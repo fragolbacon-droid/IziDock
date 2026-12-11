@@ -1,21 +1,44 @@
 # TinyDock
 
-A small native replacement for RoundedTB. It rounds the Windows 11 taskbar or
-splits it into separate rounded segments (Widgets / Apps / Tray), with the
-same settings as RoundedTB except "Show clock".
+A tiny native rounded taskbar for Windows 11. It rounds the taskbar or splits
+it into separate rounded segments (Widgets / Apps / Tray), so the taskbar
+looks like a dock.
 
-## Build (w64devkit)
+TinyDock is inspired by [RoundedTB](https://github.com/torchgm/RoundedTB)
+(and [Gniang's maintained fork](https://github.com/Gniang/RoundedTB)) and
+offers the same settings (except "Show clock"). It is a rewrite in plain C
+using only the Win32 API: no .NET runtime, a ~90 KB exe, near-zero startup
+impact and very low CPU use.
+
+What it adds:
+
+- The Apps segment follows Windows' own icon animation when apps open and
+  close (the slide curve was fitted from logs on build 26300.10075).
+- Hover segments only appear over their own spot (hovering the apps doesn't
+  bring up the tray), and sink away smoothly.
+- "Start when I sign in" that works, with the taskbar rounded right after login.
+
+Tested on Windows 11 build 26300.10075, one 4K monitor at 200% scaling,
+centred taskbar icons. Multi-monitor setups and other builds should work but
+are untested; issues and feedback are welcome.
+
+## Download
+
+Get `TinyDock.exe` from the [Releases](../../releases) page. No installer:
+put it in a folder of its own (settings are saved next to it) and run it.
+
+## Build it yourself (w64devkit)
 
 1. Download w64devkit from its official GitHub releases page
    (github.com/skeeto/w64devkit) and unzip it anywhere, e.g. `C:\w64devkit`.
-2. Unzip this TinyDock folder, e.g. to `C:\TinyDock`.
+2. Put the TinyDock source in a folder, e.g. `C:\TinyDock`.
 3. Run `C:\w64devkit\w64devkit.exe`. A shell window opens.
 4. In that shell:
 
        cd C:/TinyDock
        sh build.sh
 
-   This produces `TinyDock.exe` (no installer, no other files needed).
+   This produces `TinyDock.exe`.
 
 ## First run
 
@@ -26,13 +49,13 @@ same settings as RoundedTB except "Show clock".
 
 ## Settings
 
-Per segment (pick Widgets / Apps / Tray with the buttons at the top):
+Per segment (pick it with the buttons at the top):
 
-- **Visibility**: Always show / Only when hovered / Hidden
-- **Corner radius**, **Top / Bottom margin** (inset from the taskbar edges)
 - Segments: **Widgets (left)** = weather/news button, **Apps (centre)** =
   Start, Search, Task View and app icons (the dock), **Tray (right)** = tray
   icons, network, volume, clock
+- **Visibility**: Always show / Only when hovered / Hidden
+- **Corner radius**, **Top / Bottom margin** (inset from the taskbar edges)
 - **Left / Right padding**: extra space added around the segment's icons
   (margins shrink a segment, padding grows it)
 - **Width**: fixed segment width in pixels (0 = automatic)
@@ -45,6 +68,8 @@ Global:
 - **When Alt+Tab or Win+Tab is pressed, restore the taskbar**
 - **Improve compatibility with TranslucentTB and other mods**: re-applies
   the shape every second (may flicker slightly)
+- **Start TinyDock when I sign in to Windows**: adds it to your user's startup
+  list (no admin rights). If you move TinyDock.exe, untick and re-tick it.
 - **Auto-hide**: leave as Windows has it / always show / auto-hide
 - **Tray icon**: show or hide. If hidden, run `TinyDock.exe` again to open
   the settings window.
@@ -60,10 +85,10 @@ Right-click the tray icon: Settings, Pause, Exit. Double-click opens Settings.
 
 - `TinyDock.exe /reset` stops TinyDock and restores the normal taskbar.
 - Restarting Explorer also restores the normal taskbar.
+- `TinyDock.exe /log` writes `TinyDock.log` next to the exe, with every
+  measurement and shape it applies. Attach it to an issue if something
+  looks off.
 
-## Start with Windows
+## Licence
 
-Tick **Start TinyDock when I sign in to Windows** in the settings window and
-click Apply. This adds TinyDock to your user's startup list (no admin rights);
-it then also appears in Task Manager > Startup apps. If you move
-TinyDock.exe to another folder, untick and re-tick it so the path updates.
+MIT, see [LICENSE](LICENSE).
