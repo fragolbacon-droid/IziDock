@@ -7,7 +7,7 @@ looks like a dock.
 TinyDock is inspired by [RoundedTB](https://github.com/torchgm/RoundedTB)
 (and [Gniang's maintained fork](https://github.com/Gniang/RoundedTB)) and
 offers the same settings (except "Show clock"). It is a rewrite in plain C
-using only the Win32 API: no .NET runtime, a ~90 KB exe, near-zero startup
+using only the Win32 API: no .NET runtime, a ~100 KB exe, near-zero startup
 impact and very low CPU use.
 
 What it adds:
