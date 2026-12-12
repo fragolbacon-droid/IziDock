@@ -1,10 +1,10 @@
-# TinyDock
+# IziDock
 
 A tiny native rounded taskbar for Windows 11. It rounds the taskbar or splits
 it into separate rounded segments (Widgets / Apps / Tray), so the taskbar
 looks like a dock.
 
-TinyDock is inspired by [RoundedTB](https://github.com/torchgm/RoundedTB)
+IziDock is inspired by [RoundedTB](https://github.com/torchgm/RoundedTB)
 (and [Gniang's maintained fork](https://github.com/Gniang/RoundedTB)) and
 offers the same settings (except "Show clock"). It is a rewrite in plain C
 using only the Win32 API: no .NET runtime, a ~100 KB exe, near-zero startup
@@ -22,30 +22,36 @@ Tested on Windows 11 build 26300.10075, one 4K monitor at 200% scaling,
 centred taskbar icons. Multi-monitor setups and other builds should work but
 are untested; issues and feedback are welcome.
 
+## Coming from TinyDock?
+
+IziDock was called TinyDock until v1.0. Just run `IziDock.exe`: it closes a
+running TinyDock, copies your `TinyDock.ini` settings and moves the "start
+when I sign in" entry over. You can then delete `TinyDock.exe`.
+
 ## Download
 
-Get `TinyDock.exe` from the [Releases](../../releases) page. No installer:
+Get `IziDock.exe` from the [Releases](../../releases) page. No installer:
 put it in a folder of its own (settings are saved next to it) and run it.
 
 ## Build it yourself (w64devkit)
 
 1. Download w64devkit from its official GitHub releases page
    (github.com/skeeto/w64devkit) and unzip it anywhere, e.g. `C:\w64devkit`.
-2. Put the TinyDock source in a folder, e.g. `C:\TinyDock`.
+2. Put the IziDock source in a folder, e.g. `C:\IziDock`.
 3. Run `C:\w64devkit\w64devkit.exe`. A shell window opens.
 4. In that shell:
 
-       cd C:/TinyDock
+       cd C:/IziDock
        sh build.sh
 
-   This produces `TinyDock.exe`.
+   This produces `IziDock.exe`.
 
 ## First run
 
 1. Quit RoundedTB first (tray icon > Exit). Two tools shaping the
    taskbar at once will fight each other.
-2. Run `TinyDock.exe`. On first run the settings window opens.
-3. Settings are saved in `TinyDock.ini` next to the exe.
+2. Run `IziDock.exe`. On first run the settings window opens.
+3. Settings are saved in `IziDock.ini` next to the exe.
 
 ## Settings
 
@@ -68,10 +74,10 @@ Global:
 - **When Alt+Tab or Win+Tab is pressed, restore the taskbar**
 - **Improve compatibility with TranslucentTB and other mods**: re-applies
   the shape every second (may flicker slightly)
-- **Start TinyDock when I sign in to Windows**: adds it to your user's startup
-  list (no admin rights). If you move TinyDock.exe, untick and re-tick it.
+- **Start IziDock when I sign in to Windows**: adds it to your user's startup
+  list (no admin rights). If you move IziDock.exe, untick and re-tick it.
 - **Auto-hide**: leave as Windows has it / always show / auto-hide
-- **Tray icon**: show or hide. If hidden, run `TinyDock.exe` again to open
+- **Tray icon**: show or hide. If hidden, run `IziDock.exe` again to open
   the settings window.
 
 Defaults: radius 7, margins 3, Apps always visible, Widgets and Tray only
@@ -83,9 +89,9 @@ Right-click the tray icon: Settings, Pause, Exit. Double-click opens Settings.
 
 ## If something goes wrong
 
-- `TinyDock.exe /reset` stops TinyDock and restores the normal taskbar.
+- `IziDock.exe /reset` stops IziDock and restores the normal taskbar.
 - Restarting Explorer also restores the normal taskbar.
-- `TinyDock.exe /log` writes `TinyDock.log` next to the exe, with every
+- `IziDock.exe /log` writes `IziDock.log` next to the exe, with every
   measurement and shape it applies. Attach it to an issue if something
   looks off.
 
