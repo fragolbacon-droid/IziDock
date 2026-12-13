@@ -17,6 +17,7 @@ What it adds:
 - Hover segments only appear over their own spot (hovering the apps doesn't
   bring up the tray), and sink away smoothly.
 - "Start when I sign in" that works, with the taskbar rounded right after login.
+  The taskbar shrinks smoothly into the dock instead of being cut at once.
 
 Tested on Windows 11 build 26300.10075, one 4K monitor at 200% scaling,
 centred taskbar icons. Multi-monitor setups and other builds should work but
@@ -32,6 +33,11 @@ when I sign in" entry over. You can then delete `TinyDock.exe`.
 
 Get `IziDock.exe` from the [Releases](../../releases) page. No installer:
 put it in a folder of its own (settings are saved next to it) and run it.
+
+Windows may show "Windows protected your PC" the first time you run it. That
+is SmartScreen: the exe is new and not code-signed, so it has no reputation
+yet. Click **More info**, then **Run anyway**. You can also build it yourself
+from the source below.
 
 ## Build it yourself (w64devkit)
 
@@ -75,13 +81,23 @@ Global:
 - **Improve compatibility with TranslucentTB and other mods**: re-applies
   the shape every second (may flicker slightly)
 - **Start IziDock when I sign in to Windows**: adds it to your user's startup
-  list (no admin rights). If you move IziDock.exe, untick and re-tick it.
+  list (no admin rights). If you move the IziDock folder, the entry is
+  updated the next time you run IziDock from its new place.
 - **Auto-hide**: leave as Windows has it / always show / auto-hide
 - **Tray icon**: show or hide. If hidden, run `IziDock.exe` again to open
   the settings window.
 
 Defaults: radius 7, margins 3, Apps always visible, Widgets and Tray only
 when hovered.
+
+Advanced (edit `IziDock.ini` by hand, then restart IziDock):
+
+- **IgnoreApps**: programs whose windows opening or closing the dock should
+  not react to, separated by `;`. Useful for a program that flashes a window
+  for a split second at startup, which makes the dock twitch. Run IziDock
+  with `/log` to see which program it is. Example, in the `[General]` section:
+
+      IgnoreApps=SPACE LCD Software V2_1_0.exe
 
 ## Tray menu
 

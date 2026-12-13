@@ -78,6 +78,8 @@ static const IID TD_IID_IUIAutomation =
 #define GL_EASE  1          /* GLIDE_MS ease-out glide */
 #define GL_TRACK 2          /* TRACK_MS linear glide: smooths live following */
 #define GL_MODEL 3          /* replay of Windows' icon slide (S-curve over MODEL_MS) */
+#define GL_INTRO 4          /* INTRO_MS ease-in-out: first shaping, from the full taskbar */
+#define INTRO_MS 450
 
 /* Windows' icon slide, fitted from ~100 logged opens/closes: a cubic-bezier
    curve (x1, 0, x2, 1), its duration, and its delay after the event. */
@@ -235,6 +237,7 @@ static UINT      g_msgTaskbarCreated;
 static BOOL      g_paused;
 static BOOL      g_trayShown;
 static wchar_t   g_iniPath[MAX_PATH];
+static wchar_t   g_ignore[1024];    /* ";app1.exe;app2.exe;" (lower case), from IgnoreApps */
 
 static Settings  g_set;     /* active settings */
 static Settings  g_edit;    /* working copy in the settings window */
@@ -389,6 +392,24 @@ static BOOL LoadSettings(void)
     g_set.autohide      = IniInt(L"General", L"AutoHide", g_set.autohide);
     g_set.trayIcon      = IniInt(L"General", L"HideTrayIcon", g_set.trayIcon);
     ClampSettings(&g_set);
+
+    /* IgnoreApps=a.exe;b.exe : programs whose windows opening or closing the
+       dock should not react to (e.g. one that flashes a window at startup). */
+    {
+        wchar_t raw[900], *tok, *ctx = NULL;
+        GetPrivateProfileStringW(L"General", L"IgnoreApps", L"", raw, 900, g_iniPath);
+        wcscpy(g_ignore, L";");
+        for (tok = wcstok(raw, L";", &ctx); tok; tok = wcstok(NULL, L";", &ctx)) {
+            size_t n;
+            while (*tok == L' ') tok++;
+            n = wcslen(tok);
+            while (n && tok[n - 1] == L' ') tok[--n] = 0;
+            if (!n || wcslen(g_ignore) + n + 2 >= 1024) continue;
+            wcscat(g_ignore, tok);
+            wcscat(g_ignore, L";");
+        }
+        _wcslwr(g_ignore);
+    }
     return existed;
 }
 
@@ -628,6 +649,11 @@ static void CurSegRect(Taskbar *tb, int i, DWORD now, RECT *out)
         if ((LONG)(now - tb->glideStart[i]) < 0) e = 0.0f;
         else e = EaseInOut((float)(now - tb->glideStart[i]) / (float)tb->modelDur,
                            tb->modelX1, tb->modelX2);
+    } else if (tb->glideMode[i] == GL_INTRO) {
+        t = (float)(now - tb->glideStart[i]) / (float)INTRO_MS;
+        if (t >= 1.0f) e = 1.0f;
+        else if (t <= 0.0f) e = 0.0f;
+        else e = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);   /* soft start and landing */
     } else {
         e = EaseOut((float)(now - tb->glideStart[i]) / (float)GLIDE_MS);
     }
@@ -727,8 +753,20 @@ static BOOL ScanTaskbar(Taskbar *tb)
     }
 
     if (!tb->layoutOk) {                       /* first measurement: take it */
+        RECT wr;
         LogF("adopt (first)");
         for (i = 0; i < SEG_COUNT; i++) AdoptSeg(tb, i, &m[i], mh[i], GL_NONE, now);
+        /* Instead of cutting the taskbar at once, shrink it from full width
+           into the dock. */
+        if (g_set.split && mh[SEG_APPS] && GetWindowRect(tb->hwnd, &wr)) {
+            tb->from[SEG_APPS]       = m[SEG_APPS];
+            tb->from[SEG_APPS].left  = wr.left;
+            tb->from[SEG_APPS].right = wr.right;
+            tb->gliding[SEG_APPS]    = TRUE;
+            tb->glideMode[SEG_APPS]  = GL_INTRO;
+            tb->glideStart[SEG_APPS] = now;
+            LogF("intro: shrink from [%ld..%ld]", wr.left, wr.right);
+        }
         return FALSE;
     }
 
@@ -1107,7 +1145,8 @@ static void ApplyTaskbar(Taskbar *tb, BOOL force)
         if (!tb->gliding[i]) continue;
         {
             DWORD dur = tb->glideMode[i] == GL_TRACK ? TRACK_MS :
-                        tb->glideMode[i] == GL_MODEL ? tb->modelDur : GLIDE_MS;
+                        tb->glideMode[i] == GL_MODEL ? tb->modelDur :
+                        tb->glideMode[i] == GL_INTRO ? INTRO_MS : GLIDE_MS;
             if ((LONG)(now - tb->glideStart[i]) >= (LONG)dur) tb->gliding[i] = FALSE;
             else g_animating = TRUE;
         }
@@ -1230,6 +1269,12 @@ static void RefreshLayout(BOOL force)
             /* While a slide is being replayed, don't measure: each measurement
                blocks drawing for ~15 ms and the timing model needs no help. */
             if (tb->model && (LONG)(now - tb->glideStart[SEG_APPS]) < (LONG)tb->modelDur) {
+                waiting = TRUE;
+                continue;
+            }
+            /* Same while the first shrink-in plays. */
+            if (tb->gliding[SEG_APPS] && tb->glideMode[SEG_APPS] == GL_INTRO &&
+                (LONG)(now - tb->glideStart[SEG_APPS]) < (LONG)INTRO_MS) {
                 waiting = TRUE;
                 continue;
             }
@@ -1364,6 +1409,56 @@ static void SetStartup(BOOL on)
         RegDeleteValueW(k, APP_NAME);
     }
     RegCloseKey(k);
+}
+
+/* If "start when I sign in" is on but points to an exe that no longer exists
+   (the IziDock folder was moved or renamed), point it at this exe instead.
+   It never creates the entry and never changes one whose exe still exists. */
+static void RepairStartupPath(void)
+{
+    HKEY k;
+    wchar_t val[2 * MAX_PATH], path[MAX_PATH], exe[MAX_PATH], fixed[3 * MAX_PATH];
+    const wchar_t *src, *args;
+    DWORD type, size = sizeof val - sizeof(wchar_t);
+    size_t n;
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return;
+    memset(val, 0, sizeof val);
+    if (RegQueryValueExW(k, APP_NAME, NULL, &type, (BYTE *)val, &size) != ERROR_SUCCESS ||
+        type != REG_SZ) {
+        RegCloseKey(k);
+        return;                       /* not enabled: leave it alone */
+    }
+    RegCloseKey(k);
+
+    /* The value is "C:\path\IziDock.exe", maybe followed by arguments (/log). */
+    if (val[0] == L'"') {
+        const wchar_t *q;
+        src = val + 1;
+        q = wcschr(src, L'"');
+        n = q ? (size_t)(q - src) : wcslen(src);
+        args = q ? q + 1 : L"";
+    } else {
+        const wchar_t *sp = wcschr(val, L' ');
+        src = val;
+        n = sp ? (size_t)(sp - val) : wcslen(val);
+        args = sp ? sp : L"";
+    }
+    if (n == 0 || n >= MAX_PATH) return;
+    wcsncpy(path, src, n);
+    path[n] = 0;
+
+    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return;   /* still there */
+
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(fixed, 3 * MAX_PATH, L"\"%ls\"%ls", exe, args);         /* keep any arguments */
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegSetValueExW(k, APP_NAME, 0, REG_SZ, (const BYTE *)fixed,
+                       (DWORD)((wcslen(fixed) + 1) * sizeof(wchar_t)));
+        RegCloseKey(k);
+        LogF("startup entry pointed to a missing exe, repaired");
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1645,6 +1740,52 @@ static void Shutdown(void)
     DestroyWindow(g_hMsg);
 }
 
+/* File name (e.g. "Spotify.exe") of the program that owns a window. */
+static void WindowExeName(HWND w, wchar_t *out)
+{
+    wchar_t exe[MAX_PATH];
+    const wchar_t *name;
+    DWORD pid = 0, len = MAX_PATH;
+    HANDLE p;
+
+    wcscpy(out, L"?");
+    GetWindowThreadProcessId(w, &pid);
+    p = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
+    if (!p) return;
+    if (QueryFullProcessImageNameW(p, 0, exe, &len)) {
+        name = wcsrchr(exe, L'\\');
+        wcscpy(out, name ? name + 1 : exe);
+    }
+    CloseHandle(p);
+}
+
+static BOOL IsIgnoredExe(const wchar_t *name)
+{
+    wchar_t key[MAX_PATH + 2];
+    if (g_ignore[1] == 0 || wcslen(name) > MAX_PATH - 1) return FALSE;
+    swprintf(key, MAX_PATH + 2, L";%ls;", name);
+    _wcslwr(key);
+    return wcsstr(g_ignore, key) != NULL;
+}
+
+/* Windows of ignored programs that are open, so their closing is ignored too
+   (by then the program may be gone and its name unknown). */
+static HWND g_ignoredWnd[8];
+
+static void LogShellWindow(const char *what, HWND w, const wchar_t *exe)
+{
+    wchar_t title[128] = L"";
+    char exe8[MAX_PATH * 3], title8[128 * 3];
+    DWORD pid = 0;
+
+    if (!g_log) return;
+    GetWindowThreadProcessId(w, &pid);
+    GetWindowTextW(w, title, 128);
+    WideCharToMultiByte(CP_UTF8, 0, exe, -1, exe8, sizeof exe8, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, title, -1, title8, sizeof title8, NULL, NULL);
+    LogF("shell event %s: %s pid=%lu '%s'", what, exe8, (unsigned long)pid, title8);
+}
+
 static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (g_msgShellHook && msg == g_msgShellHook) {
@@ -1655,6 +1796,13 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             /* Opening: the icon row only grows, so follow it live for a moment. */
             DWORD now = NowMs();
             int k;
+            wchar_t exe[MAX_PATH];
+            WindowExeName((HWND)lp, exe);
+            if (IsIgnoredExe(exe)) {
+                for (k = 0; k < 8; k++) if (!g_ignoredWnd[k]) { g_ignoredWnd[k] = (HWND)lp; break; }
+                LogShellWindow("created (ignored)", (HWND)lp, exe);
+                break;
+            }
             g_followUntil = now + FOLLOW_MS;
             for (k = 0; k < g_ntb; k++) {
                 g_tb[k].closeArmUntil = now; g_tb[k].appsLockUntil = now; g_tb[k].trackValid = FALSE;
@@ -1662,7 +1810,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 g_tb[k].model = FALSE; g_tb[k].modelUsed = FALSE;
                 g_tb[k].eventTick = now;
             }
-            LogF("shell event created");
+            LogShellWindow("created", (HWND)lp, exe);
             if (!g_paused && g_set.split) StartBurst();
             break;
         }
@@ -1671,13 +1819,22 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             /* Closing: take the first new size at once, then ignore the bounce. */
             DWORD now = NowMs();
             int k;
+            wchar_t exe[MAX_PATH];
+            BOOL ignored = FALSE;
+            for (k = 0; k < 8; k++)
+                if (g_ignoredWnd[k] == (HWND)lp) { g_ignoredWnd[k] = NULL; ignored = TRUE; }
+            WindowExeName((HWND)lp, exe);
+            if (ignored || IsIgnoredExe(exe)) {
+                LogShellWindow("destroyed/replaced (ignored)", (HWND)lp, exe);
+                break;
+            }
             g_followUntil = now;
             for (k = 0; k < g_ntb; k++) {
                 g_tb[k].closeArmUntil = now + CLOSE_ARM_MS; g_tb[k].trackValid = FALSE;
                 g_tb[k].model = FALSE; g_tb[k].modelUsed = FALSE;
                 g_tb[k].eventTick = now;
             }
-            LogF("shell event destroyed/replaced");
+            LogShellWindow("destroyed/replaced", (HWND)lp, exe);
             if (!g_paused && g_set.split) StartBurst();
             break;
         }
@@ -1844,6 +2001,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
     }
     StopOldInstance();
     MigrateOldSettings();
+    RepairStartupPath();
     hadIni = LoadSettings();
     if (!hadIni) SaveSettings();
 
@@ -1876,10 +2034,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
     InitUIA();
     UpdateTrayIcon();
     ApplyAutoHide();
-    RefreshLayout(TRUE);
 
-    SetTimer(g_hMsg, TIMER_TICK, TICK_MS, NULL);
-    SetTimer(g_hMsg, TIMER_LAYOUT, LAYOUT_MS, NULL);
+    /* Start the timers first: the first layout may speed them up (e.g. for
+       the shrink-in), and starting them afterwards would undo that. */
+    SetTimer(g_hMsg, TIMER_TICK, g_tickMs, NULL);
+    SetTimer(g_hMsg, TIMER_LAYOUT, g_layoutMs, NULL);
+    RefreshLayout(TRUE);
 
     if (!hadIni || (cmd && wcsstr(cmd, L"/settings")))
         OpenSettings();
