@@ -19,6 +19,12 @@ What it adds:
 - "Start when I sign in" that works, with the taskbar rounded right after login.
 - At startup (or when Explorer restarts), the taskbar shrinks smoothly into
   the dock instead of being cut at once.
+- When a maximised window, Alt+Tab or Pause brings back the full taskbar, the
+  dock expands into it smoothly, and shrinks back the same way.
+- **Background activity hint:** when a program briefly opens a window (for
+  example a startup tool popping up and closing again), its icon flashes on
+  the taskbar and the dock pulses with it on both sides, so you can see that
+  something just started in the background.
 
 Tested on Windows 11 build 26300.10075, one 4K monitor at 200% scaling,
 centred taskbar icons. Multi-monitor setups and other builds should work but
@@ -81,6 +87,9 @@ Global:
 - **When Alt+Tab or Win+Tab is pressed, restore the taskbar**
 - **Improve compatibility with TranslucentTB and other mods**: re-applies
   the shape every second (may flicker slightly)
+- **Animate switching between the dock and the full taskbar**: the shrink-in
+  at startup, and the expand/shrink when a maximised window, Alt+Tab or Pause
+  brings back the full taskbar. Untick it to switch instantly.
 - **Start IziDock when I sign in to Windows**: adds it to your user's startup
   list (no admin rights). If you move the IziDock folder, the entry is
   updated the next time you run IziDock from its new place.
@@ -90,15 +99,6 @@ Global:
 
 Defaults: radius 7, margins 3, Apps always visible, Widgets and Tray only
 when hovered.
-
-Advanced (edit `IziDock.ini` by hand, then restart IziDock):
-
-- **IgnoreApps**: programs whose windows opening or closing the dock should
-  not react to, separated by `;`. Useful for a program that flashes a window
-  for a split second at startup, which makes the dock twitch. Run IziDock
-  with `/log` to see which program it is. Example, in the `[General]` section:
-
-      IgnoreApps=SPACE LCD Software V2_1_0.exe
 
 ## Tray menu
 

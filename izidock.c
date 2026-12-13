@@ -68,6 +68,7 @@ static const IID TD_IID_IUIAutomation =
 #define HOVER_LINGER_MS 600 /* keep hover segments visible briefly after leaving */
 #define FAST_TICK_MS    10  /* tick rate while the cursor is near a taskbar or animating */
 #define ANIM_MS         150 /* sink duration of hover segments (they appear instantly) */
+#define FULL_ANIM_MS    300 /* dock <-> full taskbar (maximised window, Alt+Tab, pause) */
 #define NEAR_PX         80  /* "near the taskbar" distance, in pixels at 96 DPI */
 #define FAST_LAYOUT_MS  20  /* re-measure rate right after an app opens/closes */
 #define STABLE_MS       150 /* a new position must hold still this long to be adopted */
@@ -139,6 +140,7 @@ static const IID TD_IID_IUIAutomation =
 #define IDC_AUTOHIDE  124
 #define IDC_TRAYICON  125
 #define IDC_STARTUP   126
+#define IDC_ANIMFULL  127
 #define IDC_APPLY     130
 #define IDC_CLOSE     131
 
@@ -159,6 +161,7 @@ typedef struct {
     int restoreMax;     /* full taskbar while a maximised window is active */
     int restoreAltTab;  /* full taskbar while Alt+Tab / Win+Tab is open */
     int compat;         /* re-apply shape regularly (TranslucentTB etc.) */
+    int animFull;       /* animate dock <-> full taskbar (shrink-in, maximise...) */
     int autohide;       /* AH_* */
     int trayIcon;       /* 0 = show, 1 = hide */
 } Settings;
@@ -187,6 +190,12 @@ typedef struct {
     BOOL  layoutOk;
     DWORD hoverUntil[SEG_COUNT];   /* per segment: visible-on-hover until this tick */
     float prog[SEG_COUNT];         /* reveal animation progress 0..1 */
+    float fullProg;                /* 0 = dock, 1 = full taskbar, in between = morphing */
+    float fullFrom;                /* fullProg when the current switch started */
+    float fullTarget;              /* where the current switch is heading */
+    DWORD fullStart;               /* when it started */
+    HWND  lastMaxWnd;              /* the maximised window that made it full */
+    BOOL  lastFullWant;            /* last full/dock decision (for the log) */
     DWORD lastAnimTick;
     /* a measured layout waits here until it is confirmed by a second scan */
     /* Per segment, so one segment's movement never delays another. */
@@ -237,7 +246,6 @@ static UINT      g_msgTaskbarCreated;
 static BOOL      g_paused;
 static BOOL      g_trayShown;
 static wchar_t   g_iniPath[MAX_PATH];
-static wchar_t   g_ignore[1024];    /* ";app1.exe;app2.exe;" (lower case), from IgnoreApps */
 
 static Settings  g_set;     /* active settings */
 static Settings  g_edit;    /* working copy in the settings window */
@@ -322,6 +330,7 @@ static void DefaultSettings(Settings *s)
     s->restoreMax    = 1;
     s->restoreAltTab = 1;
     s->compat        = 1;
+    s->animFull      = 1;
     s->autohide      = AH_LEAVE;  /* never touch the Windows setting unless asked */
     s->trayIcon      = 0;
 }
@@ -364,6 +373,7 @@ static void ClampSettings(Settings *s)
     s->restoreMax    = s->restoreMax ? 1 : 0;
     s->restoreAltTab = s->restoreAltTab ? 1 : 0;
     s->compat        = s->compat ? 1 : 0;
+    s->animFull      = s->animFull ? 1 : 0;
     s->autohide      = Clamp(s->autohide, 0, 2);
     s->trayIcon      = Clamp(s->trayIcon, 0, 1);
 }
@@ -389,27 +399,10 @@ static BOOL LoadSettings(void)
     g_set.restoreMax    = IniInt(L"General", L"RestoreWhenMaximised", g_set.restoreMax);
     g_set.restoreAltTab = IniInt(L"General", L"RestoreOnAltTab", g_set.restoreAltTab);
     g_set.compat        = IniInt(L"General", L"Compatibility", g_set.compat);
+    g_set.animFull      = IniInt(L"General", L"AnimateFullTaskbar", g_set.animFull);
     g_set.autohide      = IniInt(L"General", L"AutoHide", g_set.autohide);
     g_set.trayIcon      = IniInt(L"General", L"HideTrayIcon", g_set.trayIcon);
     ClampSettings(&g_set);
-
-    /* IgnoreApps=a.exe;b.exe : programs whose windows opening or closing the
-       dock should not react to (e.g. one that flashes a window at startup). */
-    {
-        wchar_t raw[900], *tok, *ctx = NULL;
-        GetPrivateProfileStringW(L"General", L"IgnoreApps", L"", raw, 900, g_iniPath);
-        wcscpy(g_ignore, L";");
-        for (tok = wcstok(raw, L";", &ctx); tok; tok = wcstok(NULL, L";", &ctx)) {
-            size_t n;
-            while (*tok == L' ') tok++;
-            n = wcslen(tok);
-            while (n && tok[n - 1] == L' ') tok[--n] = 0;
-            if (!n || wcslen(g_ignore) + n + 2 >= 1024) continue;
-            wcscat(g_ignore, tok);
-            wcscat(g_ignore, L";");
-        }
-        _wcslwr(g_ignore);
-    }
     return existed;
 }
 
@@ -431,6 +424,7 @@ static void SaveSettings(void)
     IniPut(L"General", L"RestoreWhenMaximised", g_set.restoreMax);
     IniPut(L"General", L"RestoreOnAltTab", g_set.restoreAltTab);
     IniPut(L"General", L"Compatibility", g_set.compat);
+    IniPut(L"General", L"AnimateFullTaskbar", g_set.animFull);
     IniPut(L"General", L"AutoHide", g_set.autohide);
     IniPut(L"General", L"HideTrayIcon", g_set.trayIcon);
 }
@@ -758,7 +752,7 @@ static BOOL ScanTaskbar(Taskbar *tb)
         for (i = 0; i < SEG_COUNT; i++) AdoptSeg(tb, i, &m[i], mh[i], GL_NONE, now);
         /* Instead of cutting the taskbar at once, shrink it from full width
            into the dock. */
-        if (g_set.split && mh[SEG_APPS] && GetWindowRect(tb->hwnd, &wr)) {
+        if (g_set.animFull && g_set.split && mh[SEG_APPS] && GetWindowRect(tb->hwnd, &wr)) {
             tb->from[SEG_APPS]       = m[SEG_APPS];
             tb->from[SEG_APPS].left  = wr.left;
             tb->from[SEG_APPS].right = wr.right;
@@ -963,6 +957,23 @@ static void SyncTaskbars(void)
     int i, j;
 
     FindTaskbars(&list);
+
+    /* The window listing sometimes misses a taskbar for a moment. A taskbar
+       window that still exists is kept, with its layout; only one that is
+       really gone (Explorer restarted) is dropped. */
+    for (j = 0; j < g_ntb && list.n < MAX_TB; j++) {
+        BOOL found = FALSE;
+        for (i = 0; i < list.n; i++) if (list.h[i] == g_tb[j].hwnd) found = TRUE;
+        if (!found && IsWindow(g_tb[j].hwnd)) {
+            wchar_t cls[64];
+            if (GetClassNameW(g_tb[j].hwnd, cls, 64) &&
+                (wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0)) {
+                LogF("taskbar listing missed tb=%p, kept it", (void *)g_tb[j].hwnd);
+                list.h[list.n++] = g_tb[j].hwnd;
+            }
+        }
+    }
+
     memset(next, 0, sizeof next);
     for (i = 0; i < list.n; i++) {
         next[i].hwnd = list.h[i];
@@ -998,6 +1009,25 @@ static BOOL IsTaskSwitcher(HWND fg)
            wcscmp(cls, L"TaskSwitcherWnd") == 0;
 }
 
+/* Windows' own taskbar popups: the hidden-icons flyout, Start, Search, the
+   clock/calendar, quick settings, taskbar menus... When one of them is active,
+   the window behind it still counts, so the full/dock choice stays as it was. */
+static BOOL IsShellPopup(HWND fg)
+{
+    static const wchar_t *const popups[] = {
+        L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd",
+        L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow",
+        L"Windows.UI.Core.CoreWindow", L"Xaml_WindowedPopupClass",
+        L"ControlCenterWindow", L"#32768" /* menus */
+    };
+    wchar_t cls[64];
+    int i;
+    if (!fg || !GetClassNameW(fg, cls, 64)) return FALSE;
+    for (i = 0; i < (int)(sizeof popups / sizeof popups[0]); i++)
+        if (wcscmp(cls, popups[i]) == 0) return TRUE;
+    return FALSE;
+}
+
 static BOOL IsMaximisedOnMonitorOf(HWND fg, HWND tbHwnd)
 {
     wchar_t cls[64];
@@ -1019,7 +1049,7 @@ static void ApplyTaskbar(Taskbar *tb, BOOL force)
     HWND  fg;
     POINT pt;
     DWORD now = NowMs();
-    float animStep;
+    float animStep, morph = 0.0f;
 
     if (!IsWindow(tb->hwnd) || !GetWindowRect(tb->hwnd, &wr)) return;
     W = wr.right - wr.left;
@@ -1049,8 +1079,55 @@ static void ApplyTaskbar(Taskbar *tb, BOOL force)
 
     fg   = GetForegroundWindow();
     full = g_paused;
-    if (!full && g_set.restoreMax && IsMaximisedOnMonitorOf(fg, tb->hwnd)) full = TRUE;
+    if (!full && g_set.restoreMax) {
+        BOOL maxNow = IsMaximisedOnMonitorOf(fg, tb->hwnd);
+        if (maxNow) {
+            tb->lastMaxWnd = fg;
+        } else if (IsShellPopup(fg)) {
+            /* A taskbar popup is active: the full taskbar stays only while the
+               window behind it is still maximised (not minimised or closed). */
+            HWND w = tb->lastMaxWnd;
+            maxNow = w && IsWindow(w) && !IsIconic(w) && IsMaximisedOnMonitorOf(w, tb->hwnd);
+            if (!maxNow) tb->lastMaxWnd = NULL;
+        } else {
+            tb->lastMaxWnd = NULL;
+        }
+        if (maxNow) full = TRUE;
+    }
     if (!full && g_set.restoreAltTab && IsTaskSwitcher(fg))               full = TRUE;
+    if (g_log && full != tb->lastFullWant) {
+        wchar_t cls[64] = L"";
+        char cls8[200];
+        if (fg) GetClassNameW(fg, cls, 64);
+        WideCharToMultiByte(CP_UTF8, 0, cls, -1, cls8, sizeof cls8, NULL, NULL);
+        LogF("%s (active window class '%s')", full ? "to full taskbar" : "to dock", cls8);
+    }
+    tb->lastFullWant = full;
+
+    /* Expand to / shrink from the full taskbar smoothly: draw the dock shape
+       morphed toward the full rectangle, and only drop the shape entirely
+       once fully expanded. */
+    {
+        float target = full ? 1.0f : 0.0f, p;
+        if (target != tb->fullTarget) {               /* a new switch starts here */
+            tb->fullFrom   = tb->fullProg;
+            tb->fullTarget = target;
+            tb->fullStart  = now - 16;                 /* first frame already moves */
+        }
+        /* Position from the clock, not from frame steps, so a late frame
+           lands where it should and expand and shrink take the same time. */
+        {
+            float d = (float)(now - tb->fullStart) / (float)FULL_ANIM_MS;
+            p = target > tb->fullFrom ? tb->fullFrom + d : tb->fullFrom - d;
+            if ((target > tb->fullFrom && p > target) || (target < tb->fullFrom && p < target) ||
+                target == tb->fullFrom || !g_set.animFull)
+                p = target;
+        }
+        tb->fullProg = p;
+        if (p != target) g_animating = TRUE;
+        full = p >= 1.0f;
+        if (!full && p > 0.0f) morph = p * p * (3.0f - 2.0f * p);   /* smoothstep */
+    }
 
     memset(rects, 0, sizeof rects);
     memset(rad, 0, sizeof rad);
@@ -1135,6 +1212,23 @@ static void ApplyTaskbar(Taskbar *tb, BOOL force)
                     if (rad[nr] > maxR) rad[nr] = maxR;
                 }
                 nr++;
+            }
+        }
+        /* Morphing toward the full taskbar: every rect grows to the whole
+           taskbar and its corners straighten. */
+        if (morph > 0.0f) {
+            for (i = 0; i < nr; i++) {
+                rects[i].left   = rects[i].left   - (LONG)(rects[i].left * morph);
+                rects[i].top    = rects[i].top    - (LONG)(rects[i].top * morph);
+                rects[i].right  = rects[i].right  + (LONG)((W - rects[i].right) * morph);
+                rects[i].bottom = rects[i].bottom + (LONG)((H - rects[i].bottom) * morph);
+                rad[i]          = (int)(rad[i] * (1.0f - morph));
+            }
+            if (nr == 0) {                      /* nothing shown: grow from the centre */
+                rects[0].left = (LONG)(W / 2 * (1.0f - morph));
+                rects[0].right = W - rects[0].left;
+                rects[0].top = 0; rects[0].bottom = H;
+                nr = 1;
             }
         }
     }
@@ -1269,6 +1363,11 @@ static void RefreshLayout(BOOL force)
             /* While a slide is being replayed, don't measure: each measurement
                blocks drawing for ~15 ms and the timing model needs no help. */
             if (tb->model && (LONG)(now - tb->glideStart[SEG_APPS]) < (LONG)tb->modelDur) {
+                waiting = TRUE;
+                continue;
+            }
+            /* Same while switching to or from the full taskbar. */
+            if (tb->fullProg != tb->fullTarget) {
                 waiting = TRUE;
                 continue;
             }
@@ -1552,6 +1651,7 @@ static void LoadGlobalControls(HWND dlg)
     SetCheck(dlg, IDC_RESTMAX, g_edit.restoreMax);
     SetCheck(dlg, IDC_RESTALT, g_edit.restoreAltTab);
     SetCheck(dlg, IDC_COMPAT, g_edit.compat);
+    SetCheck(dlg, IDC_ANIMFULL, g_edit.animFull);
     SendDlgItemMessageW(dlg, IDC_AUTOHIDE, CB_SETCURSEL, g_edit.autohide, 0);
     SendDlgItemMessageW(dlg, IDC_TRAYICON, CB_SETCURSEL, g_edit.trayIcon, 0);
     SetCheck(dlg, IDC_STARTUP, IsStartupEnabled());
@@ -1564,6 +1664,7 @@ static void SaveGlobalControls(HWND dlg)
     g_edit.restoreMax    = GetCheck(dlg, IDC_RESTMAX);
     g_edit.restoreAltTab = GetCheck(dlg, IDC_RESTALT);
     g_edit.compat        = GetCheck(dlg, IDC_COMPAT);
+    g_edit.animFull      = GetCheck(dlg, IDC_ANIMFULL);
     sel = SendDlgItemMessageW(dlg, IDC_AUTOHIDE, CB_GETCURSEL, 0, 0);
     if (sel != CB_ERR) g_edit.autohide = (int)sel;
     sel = SendDlgItemMessageW(dlg, IDC_TRAYICON, CB_GETCURSEL, 0, 0);
@@ -1621,15 +1722,16 @@ static void BuildSettingsControls(HWND dlg)
     MkCheck(dlg, L"When a window is maximised, restore the taskbar", Y(250), IDC_RESTMAX);
     MkCheck(dlg, L"When Alt+Tab or Win+Tab is pressed, restore the taskbar", Y(276), IDC_RESTALT);
     MkCheck(dlg, L"Improve compatibility with TranslucentTB and other mods", Y(302), IDC_COMPAT);
-    MkCheck(dlg, L"Start IziDock when I sign in to Windows", Y(328), IDC_STARTUP);
+    MkCheck(dlg, L"Animate switching between the dock and the full taskbar", Y(328), IDC_ANIMFULL);
+    MkCheck(dlg, L"Start IziDock when I sign in to Windows", Y(354), IDC_STARTUP);
 
-    MkLabel(dlg, L"Auto-hide", 12, Y(364), 120);
-    MkCombo(dlg, 140, Y(364), IDC_AUTOHIDE, ahItems, 3);
-    MkLabel(dlg, L"Tray icon", 12, Y(398), 120);
-    MkCombo(dlg, 140, Y(398), IDC_TRAYICON, trayItems, 2);
+    MkLabel(dlg, L"Auto-hide", 12, Y(390), 120);
+    MkCombo(dlg, 140, Y(390), IDC_AUTOHIDE, ahItems, 3);
+    MkLabel(dlg, L"Tray icon", 12, Y(424), 120);
+    MkCombo(dlg, 140, Y(424), IDC_TRAYICON, trayItems, 2);
 
-    MkCtl(dlg, L"BUTTON", L"Apply", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 218, Y(440), 92, 30, IDC_APPLY);
-    MkCtl(dlg, L"BUTTON", L"Close", BS_PUSHBUTTON | WS_TABSTOP, 0, 318, Y(440), 92, 30, IDC_CLOSE);
+    MkCtl(dlg, L"BUTTON", L"Apply", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 218, Y(466), 92, 30, IDC_APPLY);
+    MkCtl(dlg, L"BUTTON", L"Close", BS_PUSHBUTTON | WS_TABSTOP, 0, 318, Y(466), 92, 30, IDC_CLOSE);
 #undef Y
 }
 
@@ -1648,7 +1750,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, g_dlgDpi))
             g_font = CreateFontIndirectW(&ncm.lfMessageFont);
 
-        SetRect(&rc, 0, 0, S(422), S(528));
+        SetRect(&rc, 0, 0, S(422), S(554));
         AdjustWindowRectExForDpi(&rc, style, FALSE, 0, g_dlgDpi);
         SetWindowPos(h, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1759,26 +1861,14 @@ static void WindowExeName(HWND w, wchar_t *out)
     CloseHandle(p);
 }
 
-static BOOL IsIgnoredExe(const wchar_t *name)
+static void LogShellWindow(const char *what, HWND w)
 {
-    wchar_t key[MAX_PATH + 2];
-    if (g_ignore[1] == 0 || wcslen(name) > MAX_PATH - 1) return FALSE;
-    swprintf(key, MAX_PATH + 2, L";%ls;", name);
-    _wcslwr(key);
-    return wcsstr(g_ignore, key) != NULL;
-}
-
-/* Windows of ignored programs that are open, so their closing is ignored too
-   (by then the program may be gone and its name unknown). */
-static HWND g_ignoredWnd[8];
-
-static void LogShellWindow(const char *what, HWND w, const wchar_t *exe)
-{
-    wchar_t title[128] = L"";
+    wchar_t exe[MAX_PATH], title[128] = L"";
     char exe8[MAX_PATH * 3], title8[128 * 3];
     DWORD pid = 0;
 
     if (!g_log) return;
+    WindowExeName(w, exe);
     GetWindowThreadProcessId(w, &pid);
     GetWindowTextW(w, title, 128);
     WideCharToMultiByte(CP_UTF8, 0, exe, -1, exe8, sizeof exe8, NULL, NULL);
@@ -1796,13 +1886,6 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             /* Opening: the icon row only grows, so follow it live for a moment. */
             DWORD now = NowMs();
             int k;
-            wchar_t exe[MAX_PATH];
-            WindowExeName((HWND)lp, exe);
-            if (IsIgnoredExe(exe)) {
-                for (k = 0; k < 8; k++) if (!g_ignoredWnd[k]) { g_ignoredWnd[k] = (HWND)lp; break; }
-                LogShellWindow("created (ignored)", (HWND)lp, exe);
-                break;
-            }
             g_followUntil = now + FOLLOW_MS;
             for (k = 0; k < g_ntb; k++) {
                 g_tb[k].closeArmUntil = now; g_tb[k].appsLockUntil = now; g_tb[k].trackValid = FALSE;
@@ -1810,7 +1893,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 g_tb[k].model = FALSE; g_tb[k].modelUsed = FALSE;
                 g_tb[k].eventTick = now;
             }
-            LogShellWindow("created", (HWND)lp, exe);
+            LogShellWindow("created", (HWND)lp);
             if (!g_paused && g_set.split) StartBurst();
             break;
         }
@@ -1819,22 +1902,13 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             /* Closing: take the first new size at once, then ignore the bounce. */
             DWORD now = NowMs();
             int k;
-            wchar_t exe[MAX_PATH];
-            BOOL ignored = FALSE;
-            for (k = 0; k < 8; k++)
-                if (g_ignoredWnd[k] == (HWND)lp) { g_ignoredWnd[k] = NULL; ignored = TRUE; }
-            WindowExeName((HWND)lp, exe);
-            if (ignored || IsIgnoredExe(exe)) {
-                LogShellWindow("destroyed/replaced (ignored)", (HWND)lp, exe);
-                break;
-            }
             g_followUntil = now;
             for (k = 0; k < g_ntb; k++) {
                 g_tb[k].closeArmUntil = now + CLOSE_ARM_MS; g_tb[k].trackValid = FALSE;
                 g_tb[k].model = FALSE; g_tb[k].modelUsed = FALSE;
                 g_tb[k].eventTick = now;
             }
-            LogShellWindow("destroyed/replaced", (HWND)lp, exe);
+            LogShellWindow("destroyed/replaced", (HWND)lp);
             if (!g_paused && g_set.split) StartBurst();
             break;
         }
@@ -1843,10 +1917,15 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
-        /* Explorer restarted: tray icon and taskbar windows are new. */
+        /* Explorer restarted, or something just refreshed the tray: re-add the
+           tray icon and re-apply the shapes. A taskbar that is still the same
+           window keeps its layout (no shrink-in); one that is new (Explorer
+           really restarted) is picked up fresh by SyncTaskbars. */
+        int k;
+        LogF("TaskbarCreated received");
         g_trayShown = FALSE;
         UpdateTrayIcon();
-        g_ntb = 0;
+        for (k = 0; k < g_ntb; k++) g_tb[k].applied = FALSE;
         RegisterShellHook(TRUE);
         RefreshLayout(TRUE);
         return 0;
