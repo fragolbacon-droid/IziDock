@@ -17,7 +17,8 @@ What it adds:
 - Hover segments only appear over their own spot (hovering the apps doesn't
   bring up the tray), and sink away smoothly.
 - "Start when I sign in" that works, with the taskbar rounded right after login.
-  The taskbar shrinks smoothly into the dock instead of being cut at once.
+- Whenever the taskbar goes from full width back to the dock (at startup,
+  after Explorer restarts...), it shrinks smoothly instead of being cut at once.
 
 Tested on Windows 11 build 26300.10075, one 4K monitor at 200% scaling,
 centred taskbar icons. Multi-monitor setups and other builds should work but
