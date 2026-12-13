@@ -94,6 +94,7 @@ static const IID TD_IID_IUIAutomation =
 #define MODEL_LAYOUT_MS 60  /* measure less often while replaying, so frames get drawn */
 #define MEASURE_LAG_MS  8   /* a measurement reflects the icons ~half a scan earlier */
 #define FOLLOW_MS       700 /* after an app opens, track the growing icon row live */
+#define MAX_UNSETTLED_MS 2000 /* safety net: adopt a new width that never holds still */
 #define CLOSE_ARM_MS    500 /* after an app closes, the next new Apps size is the final one */
 #define CLOSE_LOCK_MS   1100 /* ...and Windows' icon bounce that follows is ignored this long */
 #define BURST_MS        1500 /* how long to keep re-measuring fast after such an event */
@@ -191,6 +192,7 @@ typedef struct {
     BOOL  pendHas[SEG_COUNT];
     BOOL  pending[SEG_COUNT];
     DWORD pendSince[SEG_COUNT];    /* when the pending value last changed */
+    DWORD pendFirst[SEG_COUNT];    /* when the segment first started to differ */
     /* glide from the previous position to the newly adopted one */
     RECT  from[SEG_COUNT];
     DWORD glideStart[SEG_COUNT];
@@ -251,6 +253,8 @@ static DWORD     g_burstUntil;      /* fast re-measuring until this tick */
 static DWORD     g_followUntil;     /* an app just opened: follow Apps growth live */
 static DWORD     g_lastCompat;      /* last forced re-apply (compatibility mode) */
 static UINT      g_msgShellHook;
+static BOOL      g_shellHookOk;     /* app open/close notifications are active */
+static int       g_prevNtb;         /* taskbar count at the last layout refresh */
 
 /* Millisecond clock. timeGetTime() is precise to 1 ms while IziDock has the
    timer resolution raised (during animations); GetTickCount() only moves in
@@ -863,10 +867,19 @@ static BOOL ScanTaskbar(Taskbar *tb)
 
         /* Otherwise wait until this segment has held still, then glide there. */
         if (!tb->pending[i] || !SameSeg(&m[i], mh[i], &tb->pend[i], tb->pendHas[i])) {
+            if (!tb->pending[i]) tb->pendFirst[i] = now;
             tb->pend[i]      = m[i];
             tb->pendHas[i]   = mh[i];
             tb->pending[i]   = TRUE;
             tb->pendSince[i] = now;
+            /* Safety net: if the segment has kept moving for too long (e.g. many
+               apps reopening at login), take the newest width anyway. */
+            if (now - tb->pendFirst[i] >= MAX_UNSETTLED_MS) {
+                LogF("adopt seg=%d [%ld..%ld] (safety net, unsettled %lu ms)", i,
+                     m[i].left, m[i].right, (unsigned long)(now - tb->pendFirst[i]));
+                AdoptSeg(tb, i, &m[i], mh[i], GL_EASE, now);
+                continue;
+            }
             waiting = TRUE;
             continue;
         }
@@ -1160,6 +1173,19 @@ static void TickAll(BOOL force)
     UpdateTimerRes();
 }
 
+/* Ask Windows to tell us when app windows open and close. When IziDock starts
+   very early (e.g. from the Userinit registry key) Explorer may not exist yet,
+   so this is retried until it works and redone whenever the taskbar appears. */
+static void RegisterShellHook(BOOL force)
+{
+    if (!g_hMsg) return;
+    if (g_shellHookOk && !force) return;
+    DeregisterShellHookWindow(g_hMsg);       /* never register twice */
+    g_shellHookOk = RegisterShellHookWindow(g_hMsg) &&
+                    FindWindowW(L"Shell_TrayWnd", NULL) != NULL;
+    LogF("shell hook %s", g_shellHookOk ? "registered" : "not ready, will retry");
+}
+
 static void SetLayoutRate(UINT ms)
 {
     if (ms != g_layoutMs && g_hMsg) {
@@ -1195,6 +1221,9 @@ static void RefreshLayout(BOOL force)
     DWORD now = NowMs();
 
     SyncTaskbars();
+    if (g_ntb > 0 && g_prevNtb == 0) RegisterShellHook(TRUE);   /* taskbar just appeared */
+    else if (!g_shellHookOk)          RegisterShellHook(FALSE);  /* keep trying */
+    g_prevNtb = g_ntb;
     if (!g_paused && g_set.split)
         for (i = 0; i < g_ntb; i++) {
             Taskbar *tb = &g_tb[i];
@@ -1661,6 +1690,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         g_trayShown = FALSE;
         UpdateTrayIcon();
         g_ntb = 0;
+        RegisterShellHook(TRUE);
         RefreshLayout(TRUE);
         return 0;
     }
@@ -1841,7 +1871,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
     if (!g_hMsg) return 1;
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_msgShellHook      = RegisterWindowMessageW(L"SHELLHOOK");
-    RegisterShellHookWindow(g_hMsg);
+    RegisterShellHook(FALSE);
 
     InitUIA();
     UpdateTrayIcon();
