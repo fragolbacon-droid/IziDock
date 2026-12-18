@@ -21,10 +21,41 @@ What it adds:
   the dock instead of being cut at once.
 - When a maximised window, Alt+Tab or Pause brings back the full taskbar, the
   dock expands into it smoothly, and shrinks back the same way.
-- **Background activity hint:** when a program briefly opens a window (for
-  example a startup tool popping up and closing again), its icon flashes on
-  the taskbar and the dock pulses with it on both sides, so you can see that
-  something just started in the background.
+- Built-in transparency, so TranslucentTB isn't needed: a **Blur** slider from
+  fully clear to fully blurred, and a tint colour laid evenly over it with its
+  own opacity. It stays inside the rounded segments.
+
+## Built-in transparency
+
+Tick **Built-in transparency** in the settings, then:
+
+- **Blur**: how much of the frosted layer shows, from 0% (fully clear) to
+  100% (fully blurred).
+- **Tint colour** and **Tint strength**: an even sheet of colour over the
+  whole taskbar, on top of the blur. The strength is its opacity: 0% = no
+  colour, 50% = half colour, 100% = solid colour.
+
+Everything previews live; **Apply** keeps it. Quit TranslucentTB first: two tools
+setting the taskbar's look at once will fight each other.
+
+How it works: the taskbar window is made see-through (the clear base), and
+Windows' own taskbar background, an acrylic blur drawn inside Explorer, gets
+its tint turned off and is faded by the slider. That background can only be
+changed from inside Explorer, so IziDock loads a small helper, `IziTap.dll`,
+into Explorer through Windows' XAML diagnostics interface (the same mechanism
+Visual Studio's Live Visual Tree uses). Keep `IziTap.dll` next to
+`IziDock.exe`. When IziDock pauses or quits, or the option is switched off,
+Windows' normal look comes straight back. The helper stays idle in Explorer
+until Explorer restarts.
+
+Some antivirus tools may flag `IziTap.dll`: loading code into Explorer is
+unusual, even through Windows' own diagnostics interface. The full source is
+in `iztap.c`, and you can build it yourself. If you'd rather not use the
+helper, leave **Built-in transparency** unticked: IziDock then never loads it.
+
+To update: quit IziDock, replace `IziDock.exe` and `IziTap.dll`, then restart
+Explorer (PowerShell: `Stop-Process -Name explorer -Force`) so the new helper
+is used, and start IziDock again.
 
 Tested on Windows 11 build 26300.10075, one 4K monitor at 200% scaling,
 centred taskbar icons. Multi-monitor setups and other builds should work but
@@ -38,8 +69,9 @@ when I sign in" entry over. You can then delete `TinyDock.exe`.
 
 ## Download
 
-Get `IziDock.exe` from the [Releases](../../releases) page. No installer:
-put it in a folder of its own (settings are saved next to it) and run it.
+Get `IziDock.exe` and `IziTap.dll` (or the zip with both) from the
+[Releases](../../releases) page. No installer: put them together in a folder
+of their own (settings are saved next to them) and run `IziDock.exe`.
 
 Windows may show "Windows protected your PC" the first time you run it. That
 is SmartScreen: the exe is new and not code-signed, so it has no reputation
@@ -57,7 +89,7 @@ from the source below.
        cd C:/IziDock
        sh build.sh
 
-   This produces `IziDock.exe`.
+   This produces `IziDock.exe` and `IziTap.dll` (the transparency helper).
 
 ## First run
 

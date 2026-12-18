@@ -22,6 +22,7 @@
 #include <shellapi.h>
 #include <mmsystem.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <oleauto.h>
 #include <uiautomation.h>
 #include <stdio.h>
@@ -63,6 +64,7 @@ static const IID TD_IID_IUIAutomation =
 
 #define TIMER_TICK      1   /* hover / maximise / Alt+Tab checks */
 #define TIMER_LAYOUT    2   /* UI Automation scan of segment positions */
+#define TIMER_TAP       3   /* waiting for Explorer to load the transparency helper */
 #define TICK_MS         100
 #define LAYOUT_MS       1000
 #define HOVER_LINGER_MS 600 /* keep hover segments visible briefly after leaving */
@@ -141,6 +143,13 @@ static const IID TD_IID_IUIAutomation =
 #define IDC_TRAYICON  125
 #define IDC_STARTUP   126
 #define IDC_ANIMFULL  127
+#define IDC_LOOK      128
+#define IDC_BLUR      129
+#define IDC_BLURVAL   132
+#define IDC_TINTSWATCH 133
+#define IDC_TINTPICK  134
+#define IDC_TINT      135
+#define IDC_TINTVAL   136
 #define IDC_APPLY     130
 #define IDC_CLOSE     131
 
@@ -164,6 +173,10 @@ typedef struct {
     int animFull;       /* animate dock <-> full taskbar (shrink-in, maximise...) */
     int autohide;       /* AH_* */
     int trayIcon;       /* 0 = show, 1 = hide */
+    int look;           /* built-in transparency on (instead of TranslucentTB) */
+    int blur;           /* 100 = full blur, 0 = fully clear */
+    int tintRgb;        /* tint colour, 0x00RRGGBB */
+    int tint;           /* tint strength 0..100 */
 } Settings;
 
 static const wchar_t *SEG_NAMES[SEG_COUNT] = { L"Widgets", L"Apps", L"Tray" };  /* INI sections */
@@ -333,6 +346,10 @@ static void DefaultSettings(Settings *s)
     s->animFull      = 1;
     s->autohide      = AH_LEAVE;  /* never touch the Windows setting unless asked */
     s->trayIcon      = 0;
+    s->look          = 0;
+    s->blur          = 100;
+    s->tintRgb       = 0xFB4D46;   /* tart, like the RAM lighting */
+    s->tint          = 0;
 }
 
 static void BuildIniPath(void)
@@ -376,6 +393,10 @@ static void ClampSettings(Settings *s)
     s->animFull      = s->animFull ? 1 : 0;
     s->autohide      = Clamp(s->autohide, 0, 2);
     s->trayIcon      = Clamp(s->trayIcon, 0, 1);
+    s->look          = s->look ? 1 : 0;
+    s->blur          = Clamp(s->blur, 0, 100);
+    s->tintRgb      &= 0xFFFFFF;
+    s->tint          = Clamp(s->tint, 0, 100);
 }
 
 /* Returns FALSE if no INI file existed yet. */
@@ -402,6 +423,14 @@ static BOOL LoadSettings(void)
     g_set.animFull      = IniInt(L"General", L"AnimateFullTaskbar", g_set.animFull);
     g_set.autohide      = IniInt(L"General", L"AutoHide", g_set.autohide);
     g_set.trayIcon      = IniInt(L"General", L"HideTrayIcon", g_set.trayIcon);
+    g_set.look          = IniInt(L"Look", L"BuiltInTransparency", g_set.look);
+    g_set.blur          = IniInt(L"Look", L"Blur", g_set.blur);
+    {
+        wchar_t hex[16];
+        GetPrivateProfileStringW(L"Look", L"TintColor", L"", hex, 16, g_iniPath);
+        if (hex[0] == L'#') g_set.tintRgb = (int)wcstoul(hex + 1, NULL, 16);
+    }
+    g_set.tint          = IniInt(L"Look", L"TintStrength", g_set.tint);
     ClampSettings(&g_set);
     return existed;
 }
@@ -427,6 +456,14 @@ static void SaveSettings(void)
     IniPut(L"General", L"AnimateFullTaskbar", g_set.animFull);
     IniPut(L"General", L"AutoHide", g_set.autohide);
     IniPut(L"General", L"HideTrayIcon", g_set.trayIcon);
+    IniPut(L"Look", L"BuiltInTransparency", g_set.look);
+    IniPut(L"Look", L"Blur", g_set.blur);
+    {
+        wchar_t hex[16];
+        swprintf(hex, 16, L"#%06X", (unsigned)g_set.tintRgb);
+        WritePrivateProfileStringW(L"Look", L"TintColor", hex, g_iniPath);
+    }
+    IniPut(L"Look", L"TintStrength", g_set.tint);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1561,6 +1598,154 @@ static void RepairStartupPath(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Built-in transparency                                                */
+/* ------------------------------------------------------------------ */
+/* Two layers:
+   - the clear base: the taskbar window itself made see-through (the window
+     compositor's "transparent" effect, set here from outside Explorer; it
+     ignores the window's shape, so it stays uncoloured);
+   - the blur: Windows' own taskbar brush (an acrylic blur), with its tint turned
+     off. That brush lives inside Explorer's XAML, so a small helper, IziTap.dll,
+     is loaded into Explorer through Windows' XAML diagnostics interface and fades
+     it on request: 100 = full blur, 0 = gone (only the clear base remains).
+   Everything is put back as Windows had it when IziDock pauses, quits, or the
+   option is switched off. */
+
+#define TAP_CLASS L"IziTap.Msg"
+static const GUID CLSID_IziTap = { 0x6e3a1c52, 0x7b0e, 0x4e8b, { 0x9f, 0x3a, 0x1d, 0x2c, 0x5b, 0x7a, 0x9e, 0x41 } };
+
+typedef struct { int state, flags; DWORD color; int anim; } AccentPolicy;
+typedef struct { int attrib; void *data; SIZE_T size; } WcaData;
+typedef BOOL (WINAPI *SwcaFn)(HWND, WcaData *);
+typedef HRESULT (WINAPI *IxdeFn)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWSTR);
+
+static DWORD g_tapPid;          /* the Explorer we loaded the helper into */
+static int   g_tapTries;
+static DWORD g_tapLoadTick;     /* when we last asked Explorer to load it */
+static UINT  g_msgTapReady;     /* the helper announces itself with this */
+static BOOL  g_preview;          /* the settings window is showing unapplied look changes */
+static BOOL  g_baseOn;
+static BOOL  g_quitting;         /* shutting down: Windows' look is back, leave it */
+
+/* The look in effect: what's being previewed in the settings window, else the saved one. */
+static const Settings *LookSet(void) { return g_preview ? &g_edit : &g_set; }
+static BOOL LookActive(void) { return LookSet()->look && !g_paused; }
+
+static HWND TapWindow(void) { return FindWindowExW(HWND_MESSAGE, NULL, TAP_CLASS, NULL); }
+
+/* The clear base on every taskbar (or Windows' normal look when off). */
+static void SetClearBase(BOOL on)
+{
+    static SwcaFn swca;
+    HwndList list;
+    AccentPolicy a;
+    WcaData d;
+    int i;
+    if (!swca) swca = (SwcaFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
+    if (!swca) return;
+    if (!on && !g_baseOn) return;
+    memset(&a, 0, sizeof a);
+    /* Fully clear and uncoloured: this effect ignores IziDock's rounded shape,
+       so any colour here would spill outside the segments. The tint is drawn by
+       the helper on the blur layer instead, which stays inside them. */
+    if (on) { a.state = 2; a.flags = 2; a.color = 0; }
+    d.attrib = 19;                                          /* WCA_ACCENT_POLICY */
+    d.data = &a; d.size = sizeof a;
+    FindTaskbars(&list);
+    for (i = 0; i < list.n; i++) swca(list.h[i], &d);
+    g_baseOn = on;
+}
+
+/* Load IziTap.dll (next to IziDock.exe) into Explorer. */
+static BOOL LoadHelper(void)
+{
+    wchar_t dll[MAX_PATH], name[64], *slash;
+    HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+    DWORD pid = 0, n;
+    HMODULE xaml;
+    IxdeFn init;
+    HRESULT hr = E_FAIL;
+
+    GetModuleFileNameW(NULL, dll, MAX_PATH);
+    slash = wcsrchr(dll, L'\\');
+    if (!slash) return FALSE;
+    wcscpy(slash + 1, L"IziTap.dll");
+    if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) { LogF("IziTap.dll missing"); return FALSE; }
+    if (tray) GetWindowThreadProcessId(tray, &pid);
+    if (!pid) return FALSE;
+    xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    init = xaml ? (IxdeFn)(void *)GetProcAddress(xaml, "InitializeXamlDiagnosticsEx") : NULL;
+    if (!init) { LogF("XAML diagnostics not available"); return FALSE; }
+    /* Each connection name works once per Explorer; another tool may hold one. */
+    for (n = 1; n < 10000; n++) {
+        swprintf(name, 64, L"VisualDiagConnection%lu", n);
+        hr = init(name, pid, NULL, dll, CLSID_IziTap, NULL);
+        if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) break;
+    }
+    LogF("helper load into Explorer %lu: 0x%08lX", pid, (unsigned long)hr);
+    g_tapLoadTick = GetTickCount();
+    if (SUCCEEDED(hr)) g_tapPid = pid;
+    return SUCCEEDED(hr);
+}
+
+/* Tell the helper what to show: the blur value, or Windows' own look. */
+static BOOL TellHelper(void)
+{
+    HWND w = TapWindow();
+    WPARAM v;
+    if (!w) return FALSE;
+    if (!LookActive()) v = 0xFFFF;
+    else {
+        v = (WPARAM)LookSet()->blur;
+        PostMessageW(w, WM_APP + 2, (WPARAM)LookSet()->tintRgb, LookSet()->tint);
+    }
+    PostMessageW(w, WM_APP + 1, v, 0);
+    return TRUE;
+}
+
+/* Bring everything in line with the settings. */
+static void UpdateLook(void)
+{
+    BOOL want;
+    if (g_quitting) return;
+    want = LookActive();
+    SetClearBase(want);
+    if (TellHelper()) return;
+    if (!want) return;                          /* nothing loaded, nothing to undo */
+    /* Not loaded yet (first start, or Explorer restarted): load it now; it
+       announces itself when ready (IziTap.Ready). The timer is only a fallback,
+       e.g. right after login while Explorer is still starting. */
+    g_tapTries = 0;
+    {
+        DWORD pid = 0;
+        HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+        if (tray) GetWindowThreadProcessId(tray, &pid);
+        if (pid && pid != g_tapPid) LoadHelper();
+    }
+    SetTimer(g_hMsg, TIMER_TAP, 150, NULL);
+}
+
+static void TapTimer(void)
+{
+    DWORD pid = 0;
+    HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (TellHelper()) { KillTimer(g_hMsg, TIMER_TAP); return; }
+    if (++g_tapTries > 400) { KillTimer(g_hMsg, TIMER_TAP); LogF("helper did not come up"); return; }  /* ~60 s */
+    if (tray) GetWindowThreadProcessId(tray, &pid);
+    /* load once per Explorer; try again only if it still hasn't shown up after 4 s */
+    if (pid && (pid != g_tapPid || GetTickCount() - g_tapLoadTick > 4000)) LoadHelper();
+}
+
+/* On exit: put Windows' look back right away (the helper stays idle in
+   Explorer until Explorer restarts). */
+static void RestoreLook(void)
+{
+    HWND w = TapWindow();
+    if (w) SendMessageTimeoutW(w, WM_APP + 1, 0xFFFF, 0, SMTO_ABORTIFHUNG, 2000, NULL);
+    SetClearBase(FALSE);
+}
+
+/* ------------------------------------------------------------------ */
 /* Settings window                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -1655,6 +1840,23 @@ static void LoadGlobalControls(HWND dlg)
     SendDlgItemMessageW(dlg, IDC_AUTOHIDE, CB_SETCURSEL, g_edit.autohide, 0);
     SendDlgItemMessageW(dlg, IDC_TRAYICON, CB_SETCURSEL, g_edit.trayIcon, 0);
     SetCheck(dlg, IDC_STARTUP, IsStartupEnabled());
+    SetCheck(dlg, IDC_LOOK, g_edit.look);
+    SendDlgItemMessageW(dlg, IDC_BLUR, TBM_SETPOS, TRUE, g_edit.blur);
+    {
+        wchar_t t[16];
+        swprintf(t, 16, L"%d%%", g_edit.blur);
+        SetDlgItemTextW(dlg, IDC_BLURVAL, t);
+    }
+    SendDlgItemMessageW(dlg, IDC_TINT, TBM_SETPOS, TRUE, g_edit.tint);
+    {
+        wchar_t t[16];
+        swprintf(t, 16, L"%d%%", g_edit.tint);
+        SetDlgItemTextW(dlg, IDC_TINTVAL, t);
+    }
+    InvalidateRect(GetDlgItem(dlg, IDC_TINTSWATCH), NULL, TRUE);
+    EnableWindow(GetDlgItem(dlg, IDC_BLUR), g_edit.look);
+    EnableWindow(GetDlgItem(dlg, IDC_TINT), g_edit.look);
+    EnableWindow(GetDlgItem(dlg, IDC_TINTPICK), g_edit.look);
 }
 
 static void SaveGlobalControls(HWND dlg)
@@ -1669,6 +1871,9 @@ static void SaveGlobalControls(HWND dlg)
     if (sel != CB_ERR) g_edit.autohide = (int)sel;
     sel = SendDlgItemMessageW(dlg, IDC_TRAYICON, CB_GETCURSEL, 0, 0);
     if (sel != CB_ERR) g_edit.trayIcon = (int)sel;
+    g_edit.look = GetCheck(dlg, IDC_LOOK);
+    g_edit.blur = (int)SendDlgItemMessageW(dlg, IDC_BLUR, TBM_GETPOS, 0, 0);
+    g_edit.tint = (int)SendDlgItemMessageW(dlg, IDC_TINT, TBM_GETPOS, 0, 0);
 }
 
 static void ApplyFromDialog(HWND dlg)
@@ -1685,6 +1890,8 @@ static void ApplyFromDialog(HWND dlg)
     ApplyAutoHide();
     UpdateTrayIcon();
     RefreshLayout(TRUE);
+    g_preview = FALSE;
+    UpdateLook();
 }
 
 static void BuildSettingsControls(HWND dlg)
@@ -1730,8 +1937,31 @@ static void BuildSettingsControls(HWND dlg)
     MkLabel(dlg, L"Tray icon", 12, Y(424), 120);
     MkCombo(dlg, 140, Y(424), IDC_TRAYICON, trayItems, 2);
 
-    MkCtl(dlg, L"BUTTON", L"Apply", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 218, Y(466), 92, 30, IDC_APPLY);
-    MkCtl(dlg, L"BUTTON", L"Close", BS_PUSHBUTTON | WS_TABSTOP, 0, 318, Y(466), 92, 30, IDC_CLOSE);
+    MkCheck(dlg, L"Built-in transparency (use instead of TranslucentTB)", Y(462), IDC_LOOK);
+    MkLabel(dlg, L"Blur", 12, Y(490), 120);
+    {
+        HWND tb = MkCtl(dlg, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0,
+                        132, Y(488), 220, 30, IDC_BLUR);
+        SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        SendMessageW(tb, TBM_SETPAGESIZE, 0, 10);
+    }
+    MkCtl(dlg, L"STATIC", L"", SS_LEFT, 0, 358, Y(494), 52, 20, IDC_BLURVAL);
+    MkCtl(dlg, L"STATIC", L"0% = fully clear, 100% = full blur", SS_LEFT, 0, 140, Y(520), 270, 20, -1);
+
+    MkLabel(dlg, L"Tint colour", 12, Y(548), 120);
+    MkCtl(dlg, L"STATIC", L"", SS_NOTIFY | WS_BORDER, 0, 140, Y(548), 44, 26, IDC_TINTSWATCH);
+    MkCtl(dlg, L"BUTTON", L"Choose...", BS_PUSHBUTTON | WS_TABSTOP, 0, 192, Y(546), 92, 30, IDC_TINTPICK);
+    MkLabel(dlg, L"Tint strength", 12, Y(586), 120);
+    {
+        HWND tb = MkCtl(dlg, TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 0,
+                        132, Y(584), 220, 30, IDC_TINT);
+        SendMessageW(tb, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
+        SendMessageW(tb, TBM_SETPAGESIZE, 0, 10);
+    }
+    MkCtl(dlg, L"STATIC", L"", SS_LEFT, 0, 358, Y(590), 52, 20, IDC_TINTVAL);
+
+    MkCtl(dlg, L"BUTTON", L"Apply", BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 218, Y(630), 92, 30, IDC_APPLY);
+    MkCtl(dlg, L"BUTTON", L"Close", BS_PUSHBUTTON | WS_TABSTOP, 0, 318, Y(630), 92, 30, IDC_CLOSE);
 #undef Y
 }
 
@@ -1750,7 +1980,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0, g_dlgDpi))
             g_font = CreateFontIndirectW(&ncm.lfMessageFont);
 
-        SetRect(&rc, 0, 0, S(422), S(554));
+        SetRect(&rc, 0, 0, S(422), S(718));
         AdjustWindowRectExForDpi(&rc, style, FALSE, 0, g_dlgDpi);
         SetWindowPos(h, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1772,10 +2002,61 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
+        if (id == IDC_LOOK && HIWORD(wp) == BN_CLICKED) {
+            BOOL on = GetCheck(h, IDC_LOOK);
+            EnableWindow(GetDlgItem(h, IDC_BLUR), on);
+            EnableWindow(GetDlgItem(h, IDC_TINT), on);
+            EnableWindow(GetDlgItem(h, IDC_TINTPICK), on);
+            g_edit.look = on; g_preview = TRUE; UpdateLook();
+            return 0;
+        }
+        if ((id == IDC_TINTPICK || id == IDC_TINTSWATCH) && HIWORD(wp) == BN_CLICKED && GetCheck(h, IDC_LOOK)) {
+            static COLORREF custom[16];
+            CHOOSECOLORW cc;
+            int rgb = g_edit.tintRgb;
+            memset(&cc, 0, sizeof cc);
+            cc.lStructSize = sizeof cc;
+            cc.hwndOwner = h;
+            cc.rgbResult = RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+            cc.lpCustColors = custom;
+            cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+            if (ChooseColorW(&cc)) {
+                g_edit.tintRgb = (GetRValue(cc.rgbResult) << 16) | (GetGValue(cc.rgbResult) << 8) | GetBValue(cc.rgbResult);
+                if (!g_edit.tint) {                 /* picking a colour with no tint would show nothing */
+                    g_edit.tint = 30;
+                    SendDlgItemMessageW(h, IDC_TINT, TBM_SETPOS, TRUE, 30);
+                    SetDlgItemTextW(h, IDC_TINTVAL, L"30%");
+                }
+                InvalidateRect(GetDlgItem(h, IDC_TINTSWATCH), NULL, TRUE);
+                g_preview = TRUE; UpdateLook();
+            }
+            return 0;
+        }
         if (id == IDC_APPLY || id == IDOK) { ApplyFromDialog(h); return 0; }
         if (id == IDC_CLOSE || id == IDCANCEL) { DestroyWindow(h); return 0; }
         break;
     }
+    case WM_HSCROLL:
+        if ((HWND)lp == GetDlgItem(h, IDC_BLUR) || (HWND)lp == GetDlgItem(h, IDC_TINT)) {
+            /* Live preview while dragging; kept only with Apply. */
+            BOOL isBlur = (HWND)lp == GetDlgItem(h, IDC_BLUR);
+            int v = (int)SendMessageW((HWND)lp, TBM_GETPOS, 0, 0);
+            wchar_t t[16];
+            swprintf(t, 16, L"%d%%", v);
+            SetDlgItemTextW(h, isBlur ? IDC_BLURVAL : IDC_TINTVAL, t);
+            if (isBlur) g_edit.blur = v; else g_edit.tint = v;
+            if (GetCheck(h, IDC_LOOK)) { g_preview = TRUE; UpdateLook(); }
+        }
+        return 0;
+    case WM_CTLCOLORSTATIC:
+        if ((HWND)lp == GetDlgItem(h, IDC_TINTSWATCH)) {
+            static HBRUSH swatch;
+            int rgb = g_edit.tintRgb;
+            if (swatch) DeleteObject(swatch);
+            swatch = CreateSolidBrush(RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF));
+            return (LRESULT)swatch;
+        }
+        break;
     case WM_DPICHANGED: {
         RECT *r = (RECT *)lp;
         SetWindowPos(h, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top,
@@ -1788,6 +2069,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_DESTROY:
         if (g_font) { DeleteObject(g_font); g_font = NULL; }
         g_hSettings = NULL;
+        if (g_preview) { g_preview = FALSE; UpdateLook(); }   /* drop an unapplied preview */
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -1832,8 +2114,12 @@ static void OpenSettings(void)
 
 static void Shutdown(void)
 {
+    g_quitting = TRUE;            /* nothing may re-apply the look from here on */
     KillTimer(g_hMsg, TIMER_TICK);
     KillTimer(g_hMsg, TIMER_LAYOUT);
+    KillTimer(g_hMsg, TIMER_TAP);
+    if (g_hSettings) DestroyWindow(g_hSettings);
+    RestoreLook();
     DeregisterShellHookWindow(g_hMsg);
     if (g_hiRes) { timeEndPeriod(1); g_hiRes = FALSE; }
     ResetTaskbarShapes();
@@ -1916,6 +2202,12 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    if (g_msgTapReady && msg == g_msgTapReady) {
+        /* the helper just came up in Explorer: send the look now */
+        if (TellHelper()) KillTimer(h, TIMER_TAP);
+        return 0;
+    }
+
     if (g_msgTaskbarCreated && msg == g_msgTaskbarCreated) {
         /* Explorer restarted, or something just refreshed the tray: re-add the
            tray icon and re-apply the shapes. A taskbar that is still the same
@@ -1928,6 +2220,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         for (k = 0; k < g_ntb; k++) g_tb[k].applied = FALSE;
         RegisterShellHook(TRUE);
         RefreshLayout(TRUE);
+        UpdateLook();                 /* a new Explorer needs the helper again */
         return 0;
     }
 
@@ -1937,6 +2230,9 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (!g_paused) TickAll(FALSE);
         } else if (wp == TIMER_LAYOUT) {
             if (!g_paused) RefreshLayout(FALSE);
+            if (g_baseOn) SetClearBase(TRUE);     /* Explorer can reset it: keep it on */
+        } else if (wp == TIMER_TAP) {
+            TapTimer();
         }
         return 0;
 
@@ -1961,6 +2257,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             g_paused = !g_paused;
             if (g_paused) ResetTaskbarShapes();
             else          RefreshLayout(TRUE);
+            UpdateLook();
             UpdateTrayIcon();
             break;
         case ID_MENU_EXIT:
@@ -1976,7 +2273,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_ENDSESSION:
-        if (wp) ResetTaskbarShapes();
+        if (wp) { g_quitting = TRUE; RestoreLook(); ResetTaskbarShapes(); }
         return 0;
 
     case WM_DESTROY:
@@ -2048,6 +2345,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
             SendMessageTimeoutW(running, WM_COMMAND, ID_MENU_EXIT, 0, SMTO_ABORTIFHUNG, 3000, NULL);
         StopOldInstance();
         ResetTaskbarShapes();
+        g_baseOn = TRUE;              /* make RestoreLook undo the clear base too */
+        RestoreLook();
         return 0;
     }
 
@@ -2065,7 +2364,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     icc.dwSize = sizeof icc;
-    icc.dwICC  = ICC_STANDARD_CLASSES;
+    icc.dwICC  = ICC_STANDARD_CLASSES | ICC_BAR_CLASSES;
     InitCommonControlsEx(&icc);
 
     BuildIniPath();
@@ -2108,6 +2407,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
     if (!g_hMsg) return 1;
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_msgShellHook      = RegisterWindowMessageW(L"SHELLHOOK");
+    g_msgTapReady       = RegisterWindowMessageW(L"IziTap.Ready");
     RegisterShellHook(FALSE);
 
     InitUIA();
@@ -2119,6 +2419,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
     SetTimer(g_hMsg, TIMER_TICK, g_tickMs, NULL);
     SetTimer(g_hMsg, TIMER_LAYOUT, g_layoutMs, NULL);
     RefreshLayout(TRUE);
+    UpdateLook();
 
     if (!hadIni || (cmd && wcsstr(cmd, L"/settings")))
         OpenSettings();
