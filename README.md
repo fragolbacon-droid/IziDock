@@ -3,7 +3,9 @@
 A tiny native rounded taskbar for Windows 11. It rounds the taskbar or splits
 it into separate rounded segments (Widgets / Apps / Tray), so the taskbar
 looks like a dock.
-![Uploading Screenshot 2026-12-18 225826.png…]()
+
+![IziDock with built-in blur and a light green tint, and its settings window](https://github.com/user-attachments/assets/01e8eea6-bd91-4287-827f-f580bb9d459a)
+
 IziDock is inspired by [RoundedTB](https://github.com/torchgm/RoundedTB)
 (and [Gniang's maintained fork](https://github.com/Gniang/RoundedTB)) and
 offers the same settings (except "Show clock"). It is a rewrite in plain C
@@ -44,8 +46,7 @@ its tint turned off and is faded by the slider. That background can only be
 changed from inside Explorer, so IziDock loads a small helper, `IziTap.dll`,
 into Explorer through Windows' XAML diagnostics interface (the same mechanism
 Visual Studio's Live Visual Tree uses). Keep `IziTap.dll` next to
-`IziDock.exe`. When IziDock pauses or quits, or the option is switched off,<img width="3840" height="2160" alt="Screenshot 2026-12-18 225826" src="https://github.com/user-attachments/assets/01e8eea6-bd91-4287-827f-f580bb9d459a" />
-
+`IziDock.exe`. When IziDock pauses or quits, or the option is switched off,
 Windows' normal look comes straight back. The helper stays idle in Explorer
 until Explorer restarts.
 
