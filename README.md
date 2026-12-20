@@ -44,8 +44,8 @@ The taskbar can be at the bottom, top, left or right (Settings → Personalisati
 On a side taskbar the settings keep their names: "Widgets (left)" is the
 segment at the top end, "Tray (right)" the one at the bottom end, the paddings
 are the gaps at a segment's two ends and the margins the gaps from the long
-edges. Windows always stacks the icons from the top on a side taskbar (its
-Centre setting only applies to horizontal ones), so the dock sits there too. Quit TranslucentTB first: two tools
+edges. On a side taskbar Windows decides where the icons sit and the dock follows
+them: newer builds (26300) centre them, 25H2 (26200) stacks them from the top. Quit TranslucentTB first: two tools
 setting the taskbar's look at once will fight each other.
 
 How it works: the taskbar window is made see-through (the clear base), and
