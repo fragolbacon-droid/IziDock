@@ -37,7 +37,15 @@ Tick **Built-in transparency** in the settings, then:
   whole taskbar, on top of the blur. The strength is its opacity: 0% = no
   colour, 50% = half colour, 100% = solid colour.
 
-Everything previews live; **Apply** keeps it. Quit TranslucentTB first: two tools
+Everything previews live; **Apply** keeps it.
+
+The taskbar can be at the bottom, top, left or right (Settings → Personalisation
+→ Taskbar → Taskbar behaviours): the segments and the transparency follow it.
+On a side taskbar the settings keep their names: "Widgets (left)" is the
+segment at the top end, "Tray (right)" the one at the bottom end, the paddings
+are the gaps at a segment's two ends and the margins the gaps from the long
+edges. Windows always stacks the icons from the top on a side taskbar (its
+Centre setting only applies to horizontal ones), so the dock sits there too. Quit TranslucentTB first: two tools
 setting the taskbar's look at once will fight each other.
 
 How it works: the taskbar window is made see-through (the clear base), and

@@ -190,7 +190,8 @@ typedef struct {
     int haveIdx;
     unsigned int iColor, iTint, iLum, iFill, iStroke;
     /* the colour sheet (made from the border line) */
-    unsigned int iSFill, iSHeight, iSVAlign;
+    unsigned int iSFill, iSHeight, iSVAlign, iSHAlign, iSMinH, iSMinW;
+
     InstanceHandle strokeBrush;      /* Windows' own brush of the line, to put back */
     wchar_t strokeHeight[24], strokeVAlign[24];
     int sheetOn, sheetPrep;
@@ -244,6 +245,10 @@ static void SheetPrepare(Bar *b)
     b->iSFill   = PropIndex(b->stroke, L"Fill");
     b->iSHeight = PropIndex(b->stroke, L"Height");
     b->iSVAlign = PropIndex(b->stroke, L"VerticalAlignment");
+    b->iSHAlign = PropIndex(b->stroke, L"HorizontalAlignment");
+    b->iSMinH   = PropIndex(b->stroke, L"MinHeight");
+    b->iSMinW   = PropIndex(b->stroke, L"MinWidth");
+
     b->strokeBrush = ObjectProp(b->stroke, L"Fill");
     if (!ReadText(b->stroke, L"Height", b->strokeHeight, 24)) lstrcpyW(b->strokeHeight, L"NaN");
     if (!ReadText(b->stroke, L"VerticalAlignment", b->strokeVAlign, 24)) lstrcpyW(b->strokeVAlign, L"0");
@@ -256,9 +261,17 @@ static void SheetSet(Bar *b, const wchar_t *argb)
     SheetPrepare(b);
     if (!b->stroke || b->iSFill == (unsigned int)-1) return;
     if (!b->sheetOn) {
-        if (!SetAt(b->stroke, b->iSHeight, L"Windows.Foundation.Double", L"NaN"))
-            SetAt(b->stroke, b->iSHeight, L"Windows.Foundation.Double", L"Auto");
+        /* Windows' own layout pins the line to the taskbar's inner edge in every
+           position (top, bottom, left, right) and overrides our alignment, where a
+           size of "Auto" means 0 px. So give it a minimum of 400 px both ways:
+           a minimum only ever grows it, so a horizontal taskbar gets the full
+           height, a vertical one the full width, and what sticks out past the
+           taskbar is cut off by its window. */
+        SetAt(b->stroke, b->iSHeight, L"Windows.Foundation.Double", L"NaN");
+        SetAt(b->stroke, b->iSMinH, L"Windows.Foundation.Double", L"400");
+        SetAt(b->stroke, b->iSMinW, L"Windows.Foundation.Double", L"400");
         SetAt(b->stroke, b->iSVAlign, L"Windows.UI.Xaml.VerticalAlignment", L"Stretch");
+        SetAt(b->stroke, b->iSHAlign, L"Windows.UI.Xaml.HorizontalAlignment", L"Stretch");
         b->sheetOn = 1;
         b->lastSheet[0] = 0;
         Log("Colour sheet on");
@@ -272,9 +285,12 @@ static void SheetOff(Bar *b)
 {
     if (!b->sheetOn) return;
     SetAt(b->stroke, b->iSHeight, L"Windows.Foundation.Double", b->strokeHeight);
+    SetAt(b->stroke, b->iSMinH, L"Windows.Foundation.Double", L"0");
+    SetAt(b->stroke, b->iSMinW, L"Windows.Foundation.Double", L"0");
     SetAt(b->stroke, b->iSVAlign, L"Windows.UI.Xaml.VerticalAlignment", VAlignName(b->strokeVAlign));
     if (b->strokeBrush)
         IVisualTreeService3_SetProperty(g_tree, b->stroke, b->strokeBrush, b->iSFill);
+
     b->sheetOn = 0;
     b->lastSheet[0] = 0;
     Log("Colour sheet off");

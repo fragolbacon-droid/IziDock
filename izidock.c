@@ -539,6 +539,29 @@ static int Classify(const wchar_t *id, const wchar_t *cls)
     return -1;
 }
 
+/* Side taskbars (left / right): all segment logic works in a "turned" frame
+   where the taskbar runs left to right, so nothing else needs to know. Turning
+   swaps x and y; doing it twice gives the original back. */
+static void Turn(RECT *r)
+{
+    LONG t;
+    t = r->left;  r->left  = r->top;    r->top    = t;
+    t = r->right; r->right = r->bottom; r->bottom = t;
+}
+
+static BOOL IsVerticalRect(const RECT *r) { return (r->bottom - r->top) > (r->right - r->left); }
+
+/* The taskbar's rectangle in the turned frame (unchanged when horizontal). */
+static BOOL TaskbarRect(HWND hwnd, RECT *r, BOOL *vert)
+{
+    BOOL v;
+    if (!GetWindowRect(hwnd, r)) return FALSE;
+    v = IsVerticalRect(r);
+    if (v) Turn(r);
+    if (vert) *vert = v;
+    return TRUE;
+}
+
 static void UnionSeg(RECT *segs, BOOL *has, int seg, const RECT *r)
 {
     if (!has[seg]) {
@@ -569,13 +592,15 @@ static void MeasureTaskbar(HWND hwnd, RECT *segs, BOOL *has)
     RECT wr;
     int  i, n = 0, tbw;
     HWND tn;
+    BOOL vert;
 
     for (i = 0; i < SEG_COUNT; i++) { has[i] = FALSE; SetRectEmpty(&segs[i]); }
     g_scanLen = 0;
     g_scanBuf[0] = 0;
 
-    if (!GetWindowRect(hwnd, &wr)) return;
-    tbw = wr.right - wr.left;
+    if (!GetWindowRect(hwnd, &wr)) return;      /* real screen coordinates here */
+    vert = IsVerticalRect(&wr);
+    tbw = vert ? wr.bottom - wr.top : wr.right - wr.left;   /* length along the taskbar */
 
     if (g_uia && g_cond && g_cache &&
         SUCCEEDED(IUIAutomation_ElementFromHandle(g_uia, hwnd, &root)) && root) {
@@ -593,11 +618,12 @@ static void MeasureTaskbar(HWND hwnd, RECT *segs, BOOL *has)
                 memset(&r, 0, sizeof r);
                 if (SUCCEEDED(IUIAutomationElement_get_CachedBoundingRectangle(el, &r)) &&
                     r.right > r.left && r.bottom > r.top &&
-                    (r.right - r.left) <= tbw / 2 &&      /* skip big containers */
+                    (vert ? r.bottom - r.top : r.right - r.left) <= tbw / 2 &&   /* skip big containers */
                     IntersectRect(&ix, &r, &wr)) {
                     IUIAutomationElement_get_CachedAutomationId(el, &id);
                     IUIAutomationElement_get_CachedClassName(el, &cls);
                     seg = Classify(id, cls);
+                    if (vert) Turn(&ix);
                     if (seg >= 0) UnionSeg(segs, has, seg, &ix);
                     ScanBufF("      seg=%d [%ld..%ld x %ld..%ld] id=%ls cls=%ls\n",
                              seg, r.left, r.right, r.top, r.bottom,
@@ -616,9 +642,12 @@ static void MeasureTaskbar(HWND hwnd, RECT *segs, BOOL *has)
     tn = FindWindowExW(hwnd, NULL, L"TrayNotifyWnd", NULL);
     if (tn && IsWindowVisible(tn)) {
         RECT r, ix;
-        if (GetWindowRect(tn, &r) && r.right > r.left && (r.right - r.left) <= tbw / 2 &&
-            IntersectRect(&ix, &r, &wr))
+        if (GetWindowRect(tn, &r) && r.right > r.left &&
+            (vert ? r.bottom - r.top : r.right - r.left) <= tbw / 2 &&
+            IntersectRect(&ix, &r, &wr)) {
+            if (vert) Turn(&ix);
             UnionSeg(segs, has, SEG_TRAY, &ix);
+        }
     }
 }
 
@@ -789,7 +818,7 @@ static BOOL ScanTaskbar(Taskbar *tb)
         for (i = 0; i < SEG_COUNT; i++) AdoptSeg(tb, i, &m[i], mh[i], GL_NONE, now);
         /* Instead of cutting the taskbar at once, shrink it from full width
            into the dock. */
-        if (g_set.animFull && g_set.split && mh[SEG_APPS] && GetWindowRect(tb->hwnd, &wr)) {
+        if (g_set.animFull && g_set.split && mh[SEG_APPS] && TaskbarRect(tb->hwnd, &wr, NULL)) {
             tb->from[SEG_APPS]       = m[SEG_APPS];
             tb->from[SEG_APPS].left  = wr.left;
             tb->from[SEG_APPS].right = wr.right;
@@ -894,7 +923,7 @@ static BOOL ScanTaskbar(Taskbar *tb)
         if (i == SEG_APPS && mh[i] && tb->has[i] && (LONG)(g_followUntil - now) > 0 &&
             !tb->modelUsed && m[i].right > tb->openBase.right) {
             RECT wr;
-            if (GetWindowRect(tb->hwnd, &wr) && tb->openBase.left - wr.left > 150) {
+            if (TaskbarRect(tb->hwnd, &wr, NULL) && tb->openBase.left - wr.left > 150) {
                 LONG S = tb->openBase.left;
                 LONG F = S - (m[i].right - tb->openBase.right);
                 RECT target = m[i];
@@ -1087,8 +1116,9 @@ static void ApplyTaskbar(Taskbar *tb, BOOL force)
     POINT pt;
     DWORD now = NowMs();
     float animStep, morph = 0.0f;
+    BOOL  vert = FALSE;
 
-    if (!IsWindow(tb->hwnd) || !GetWindowRect(tb->hwnd, &wr)) return;
+    if (!IsWindow(tb->hwnd) || !TaskbarRect(tb->hwnd, &wr, &vert)) return;
     W = wr.right - wr.left;
     H = wr.bottom - wr.top;
     if (W <= 0 || H <= 0) return;
@@ -1098,6 +1128,7 @@ static void ApplyTaskbar(Taskbar *tb, BOOL force)
 #define SC(v) MulDiv((v), (int)dpi, 96)
 
     havePt = GetCursorPos(&pt);
+    if (havePt && vert) { LONG t = pt.x; pt.x = pt.y; pt.y = t; }   /* into the turned frame */
 
     /* Is the cursor near this taskbar? Then tick fast for snappy hover. */
     if (havePt) {
@@ -1311,6 +1342,7 @@ static void ApplyTaskbar(Taskbar *tb, BOOL force)
         SetWindowRgn(tb->hwnd, NULL, TRUE);
     } else {
         HRGN total = CreateRectRgn(0, 0, 0, 0);
+        if (vert) for (i = 0; i < nr; i++) Turn(&rects[i]);   /* back to the real frame */
         for (i = 0; i < nr; i++) {
             int d = rad[i] * 2;
             HRGN r = d > 0
