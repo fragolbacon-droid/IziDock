@@ -61,6 +61,9 @@ static const IID TD_IID_IUIAutomation =
 
 #define WM_APP_TRAY          (WM_APP + 1)
 #define WM_APP_SHOWSETTINGS  (WM_APP + 2)
+#define WM_APP_WINSHOWN      (WM_APP + 3)
+#define WM_APP_WINHIDDEN     (WM_APP + 4)
+#define WM_APP_TBCHANGED     (WM_APP + 5)
 
 #define TIMER_TICK      1   /* hover / maximise / Alt+Tab checks */
 #define TIMER_LAYOUT    2   /* UI Automation scan of segment positions */
@@ -277,6 +280,9 @@ static DWORD     g_burstUntil;      /* fast re-measuring until this tick */
 static DWORD     g_followUntil;     /* an app just opened: follow Apps growth live */
 static DWORD     g_lastCompat;      /* last forced re-apply (compatibility mode) */
 static UINT      g_msgShellHook;
+static DWORD     g_lastCloseAt;          /* last close report */
+static HWND      g_lastOpened;           /* last window reported as opened, and when */
+static DWORD     g_lastOpenedAt;
 static BOOL      g_shellHookOk;     /* app open/close notifications are active */
 static int       g_prevNtb;         /* taskbar count at the last layout refresh */
 
@@ -1416,6 +1422,8 @@ static void StartBurst(void)
     UpdateTimerRes();
 }
 
+static void HookTaskbarReorder(void);
+
 static void RefreshLayout(BOOL force)
 {
     int  i;
@@ -1423,7 +1431,7 @@ static void RefreshLayout(BOOL force)
     DWORD now = NowMs();
 
     SyncTaskbars();
-    if (g_ntb > 0 && g_prevNtb == 0) RegisterShellHook(TRUE);   /* taskbar just appeared */
+    if (g_ntb > 0 && g_prevNtb == 0) { RegisterShellHook(TRUE); HookTaskbarReorder(); }   /* taskbar just appeared */
     else if (!g_shellHookOk)          RegisterShellHook(FALSE);  /* keep trying */
     g_prevNtb = g_ntb;
     if (!g_paused && g_set.split)
@@ -2194,42 +2202,149 @@ static void LogShellWindow(const char *what, HWND w)
     LogF("shell event %s: %s pid=%lu '%s'", what, exe8, (unsigned long)pid, title8);
 }
 
+/* An app window opened: its taskbar icon is about to appear, the icon row only
+   grows, so follow it live for a moment. */
+static void AppOpened(HWND w, const char *how)
+{
+    DWORD now = NowMs();
+    int k;
+    if (w && w == g_lastOpened && now - g_lastOpenedAt < 400) return;   /* same window, twice */
+    g_lastOpened = w; g_lastOpenedAt = now;
+    g_followUntil = now + FOLLOW_MS;
+    for (k = 0; k < g_ntb; k++) {
+        g_tb[k].closeArmUntil = now; g_tb[k].appsLockUntil = now; g_tb[k].trackValid = FALSE;
+        g_tb[k].openBase = g_tb[k].seg[SEG_APPS];
+        g_tb[k].model = FALSE; g_tb[k].modelUsed = FALSE;
+        g_tb[k].eventTick = now;
+    }
+    LogShellWindow(how, w);
+    if (!g_paused && g_set.split) StartBurst();
+}
+
+/* An app window closed: take the first new size at once, then ignore the bounce.
+   Apps like the NVIDIA App close in several steps a few hundred ms apart; a step
+   that comes while a close is still running only extends it, so the shape doesn't
+   restart halfway through Windows' own icon slide. */
+static void AppClosed(HWND w, const char *how)
+{
+    static DWORD lastClose;
+    DWORD now = NowMs();
+    int k;
+    g_lastCloseAt = now;
+    if (lastClose && now - lastClose < 1000) {
+        /* another step of the same close: let the running follow-up carry on */
+        lastClose = now;
+        LogShellWindow("closed (continues)", w);
+        if (!g_paused && g_set.split) StartBurst();
+        return;
+    }
+    lastClose = now;
+    g_followUntil = now;
+    for (k = 0; k < g_ntb; k++) {
+        g_tb[k].closeArmUntil = now + CLOSE_ARM_MS; g_tb[k].trackValid = FALSE;
+        g_tb[k].model = FALSE; g_tb[k].modelUsed = FALSE;
+        g_tb[k].eventTick = now;
+    }
+    LogShellWindow(how, w);
+    if (!g_paused && g_set.split) StartBurst();
+}
+
+/* Windows that may get a taskbar button: top-level, not a tool window, and either
+   unowned or marked as an app window. Frameless apps (the NVIDIA App, Discord, and
+   other Chromium-based apps) have no caption, so the style isn't checked; an extra
+   window only means a short burst of quick measuring. */
+static BOOL HasTaskbarButton(HWND w)
+{
+    LONG_PTR ex;
+    RECT r;
+    if (!w || GetAncestor(w, GA_ROOT) != w) return FALSE;
+    ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return FALSE;
+    if (ex & WS_EX_APPWINDOW) return TRUE;
+    if (GetWindow(w, GW_OWNER) != NULL) return FALSE;
+    if (!GetWindowRect(w, &r) || r.right - r.left < 100 || r.bottom - r.top < 100) return FALSE;
+    return TRUE;
+}
+
+/* The shell hook reports new windows, but not an app that was already running and
+   just shows its window again (the NVIDIA App from its tray icon, Steam, Discord...).
+   Window show/hide events catch those, so the dock stretches at once instead of on
+   the next slow check. */
+#ifndef EVENT_OBJECT_CLOAKED
+#define EVENT_OBJECT_CLOAKED   0x8017
+#define EVENT_OBJECT_UNCLOAKED 0x8018
+#endif
+static void CALLBACK WinShowHide(HWINEVENTHOOK hk, DWORD ev, HWND w, LONG obj, LONG child, DWORD th, DWORD t)
+{
+    int shown = ev == EVENT_OBJECT_SHOW || ev == EVENT_OBJECT_UNCLOAKED;
+    if (obj != OBJID_WINDOW || child != CHILDID_SELF || !g_hMsg) return;
+    if (!HasTaskbarButton(w)) return;
+    /* Chromium-based apps (the NVIDIA App...) appear by being "uncloaked" by the
+       desktop compositor rather than shown. */
+    PostMessageW(g_hMsg, shown ? WM_APP_WINSHOWN : WM_APP_WINHIDDEN, ev, (LPARAM)w);
+}
+
+/* The taskbar's own button list changing ("reorder" on its ReBarWindow32). This
+   comes for every app, also ones whose window events never reach us (an app running
+   with administrator rights, like the NVIDIA App), a few hundred ms before the new
+   icon can be measured. A change right after a close report is that close. */
+static void CALLBACK TaskbarReorder(HWINEVENTHOOK hk, DWORD ev, HWND w, LONG obj, LONG child, DWORD th, DWORD t)
+{
+    wchar_t cls[32] = L"";
+    HWND root;
+    if (!w || !g_hMsg) return;
+    GetClassNameW(w, cls, 32);
+    if (wcscmp(cls, L"ReBarWindow32")) return;
+    root = GetAncestor(w, GA_ROOT);
+    if (!root) return;
+    GetClassNameW(root, cls, 32);
+    if (wcscmp(cls, L"Shell_TrayWnd") && wcscmp(cls, L"Shell_SecondaryTrayWnd")) return;
+    PostMessageW(g_hMsg, WM_APP_TBCHANGED, 0, 0);
+}
+
+static HWINEVENTHOOK g_reorderHook;
+static DWORD         g_reorderPid;
+
+/* (Re)attach to the taskbar's process; called whenever the taskbar (re)appears. */
+static void HookTaskbarReorder(void)
+{
+    HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
+    DWORD pid = 0;
+    if (tray) GetWindowThreadProcessId(tray, &pid);
+    if (!pid || pid == g_reorderPid) return;
+    if (g_reorderHook) UnhookWinEvent(g_reorderHook);
+    g_reorderHook = SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, NULL, TaskbarReorder,
+                                    pid, 0, WINEVENT_OUTOFCONTEXT);
+    g_reorderPid = g_reorderHook ? pid : 0;
+    LogF("taskbar change events %s", g_reorderHook ? "on" : "not available");
+}
+
 static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_APP_TBCHANGED) {
+        if (NowMs() - g_lastCloseAt > 600) AppOpened(NULL, "taskbar changed");
+        return 0;
+    }
+    if (msg == WM_APP_WINSHOWN) {
+        if (IsWindowVisible((HWND)lp)) AppOpened((HWND)lp, wp == EVENT_OBJECT_SHOW ? "shown" : "uncloaked");
+        return 0;
+    }
+    if (msg == WM_APP_WINHIDDEN) {
+        if (wp == EVENT_OBJECT_CLOAKED || !IsWindowVisible((HWND)lp))
+            AppClosed((HWND)lp, wp == EVENT_OBJECT_HIDE ? "hidden" : "cloaked");
+        return 0;
+    }
     if (g_msgShellHook && msg == g_msgShellHook) {
         /* An app window opened, closed or was replaced: its taskbar icon is
            about to appear or disappear, so start measuring quickly. */
         switch (wp & 0x7FFF) {
-        case HSHELL_WINDOWCREATED: {
-            /* Opening: the icon row only grows, so follow it live for a moment. */
-            DWORD now = NowMs();
-            int k;
-            g_followUntil = now + FOLLOW_MS;
-            for (k = 0; k < g_ntb; k++) {
-                g_tb[k].closeArmUntil = now; g_tb[k].appsLockUntil = now; g_tb[k].trackValid = FALSE;
-                g_tb[k].openBase = g_tb[k].seg[SEG_APPS];
-                g_tb[k].model = FALSE; g_tb[k].modelUsed = FALSE;
-                g_tb[k].eventTick = now;
-            }
-            LogShellWindow("created", (HWND)lp);
-            if (!g_paused && g_set.split) StartBurst();
+        case HSHELL_WINDOWCREATED:
+            AppOpened((HWND)lp, "created");
             break;
-        }
         case HSHELL_WINDOWDESTROYED:
-        case HSHELL_WINDOWREPLACED: {
-            /* Closing: take the first new size at once, then ignore the bounce. */
-            DWORD now = NowMs();
-            int k;
-            g_followUntil = now;
-            for (k = 0; k < g_ntb; k++) {
-                g_tb[k].closeArmUntil = now + CLOSE_ARM_MS; g_tb[k].trackValid = FALSE;
-                g_tb[k].model = FALSE; g_tb[k].modelUsed = FALSE;
-                g_tb[k].eventTick = now;
-            }
-            LogShellWindow("destroyed/replaced", (HWND)lp);
-            if (!g_paused && g_set.split) StartBurst();
+        case HSHELL_WINDOWREPLACED:
+            AppClosed((HWND)lp, "destroyed/replaced");
             break;
-        }
         }
         return 0;
     }
@@ -2441,6 +2556,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
     g_msgShellHook      = RegisterWindowMessageW(L"SHELLHOOK");
     g_msgTapReady       = RegisterWindowMessageW(L"IziTap.Ready");
     RegisterShellHook(FALSE);
+    SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, NULL, WinShowHide, 0, 0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, NULL, WinShowHide, 0, 0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HookTaskbarReorder();
 
     InitUIA();
     UpdateTrayIcon();
