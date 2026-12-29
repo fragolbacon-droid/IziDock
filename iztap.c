@@ -14,6 +14,7 @@
      PostMessage(w, WM_APP + 1, percent 0..100, 0)   set the blur
      PostMessage(w, WM_APP + 1, 0xFFFF, 0)           restore Windows' look
      PostMessage(w, WM_APP + 2, 0x00RRGGBB, 0..100)  tint colour and strength
+     PostMessage(w, WM_APP + 4, 1, 0)                write iztap.log (IziDock /log)
    Written from scratch in C; no code from other projects.
 
    Build (w64devkit):
@@ -36,19 +37,43 @@ static IXamlDiagnostics    *g_diag;
 static IVisualTreeService3 *g_tree;
 static wchar_t              g_log[MAX_PATH];
 
+/* The log is only written when IziDock runs with /log (it says so with WM_APP + 4);
+   until then the lines are kept in memory, so the start is still in the file then.
+   Each time, the file starts fresh. */
+static int  g_logOn;
+static char g_logBuf[16384];
+static int  g_logLen;
+
 static void Log(const char *fmt, ...)
 {
-    FILE *f;
+    char line[512];
+    int n;
     va_list ap;
     SYSTEMTIME t;
     if (!g_log[0]) return;
-    f = _wfopen(g_log, L"a");
-    if (!f) return;
     GetLocalTime(&t);
-    fprintf(f, "%02d:%02d:%02d  ", t.wHour, t.wMinute, t.wSecond);
-    va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
-    fputc('\n', f);
+    n = snprintf(line, sizeof line, "%02d:%02d:%02d  ", t.wHour, t.wMinute, t.wSecond);
+    va_start(ap, fmt); n += vsnprintf(line + n, sizeof line - n - 2, fmt, ap); va_end(ap);
+    if (n > (int)sizeof line - 2) n = sizeof line - 2;
+    line[n++] = '\n'; line[n] = 0;
+    if (g_logOn) {
+        FILE *f = _wfopen(g_log, L"a");
+        if (f) { fputs(line, f); fclose(f); }
+    } else if (g_logLen + n < (int)sizeof g_logBuf) {
+        memcpy(g_logBuf + g_logLen, line, n);
+        g_logLen += n;
+    }
+}
+
+static void StartLogFile(void)
+{
+    FILE *f;
+    if (g_logOn || !g_log[0]) return;
+    f = _wfopen(g_log, L"w");
+    if (!f) return;
+    fwrite(g_logBuf, 1, g_logLen, f);
     fclose(f);
+    g_logOn = 1;
 }
 
 /* ---- handles of the taskbar background parents we have seen ------------- */
@@ -369,6 +394,10 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         g_tintRgb = (DWORD)wp & 0xFFFFFF;
         g_tintPct = lp < 0 ? 0 : (lp > 100 ? 100 : (int)lp);
         QueueApply(h);
+        return 1;
+    }
+    if (m == WM_APP + 4) {
+        if (wp) StartLogFile();
         return 1;
     }
     if (m == WM_APP + 3) {

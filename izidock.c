@@ -859,6 +859,15 @@ static BOOL ScanTaskbar(Taskbar *tb)
             if (mh[i] && (LONG)(tb->closeArmUntil - now) > 0) {
                 RECT cur, t;
                 CurSegRect(tb, i, now, &cur);
+                /* A close always pulls the far end in (right, or bottom on a side taskbar). If it hasn't moved yet,
+                   Windows is halfway through its update (Notepad): wait for the
+                   next measurement instead of taking this one as final. */
+                if (cur.right - cur.left > cur.bottom - cur.top
+                        ? m[i].right >= cur.right : m[i].bottom >= cur.bottom) {
+                    tb->pending[i] = FALSE;
+                    waiting = TRUE;
+                    continue;
+                }
                 tb->lockFinal     = m[i];
                 tb->closeArmUntil = now;
                 tb->appsLockUntil = now + CLOSE_LOCK_MS;
@@ -888,8 +897,18 @@ static BOOL ScanTaskbar(Taskbar *tb)
                         RECT target = tb->lockFinal;
                         tb->sawSwing    = TRUE;
                         tb->holdingLeft = FALSE;
-                        StartModel(tb, tb->holdLeft, tb->lockFinal.left, &target,
-                                   tb->eventTick + CLOSE_DELAY_MS,
+                        /* The slide normally starts CLOSE_DELAY_MS after the close
+                           report, but some apps (the NVIDIA App) report their close
+                           50-60 ms before the taskbar reacts. How far the icons have
+                           moved by now tells when it really started. */
+                        DWORD start = tb->eventTick + CLOSE_DELAY_MS;
+                        float p = (float)(m[i].left - tb->holdLeft) /
+                                  (float)(tb->lockFinal.left - tb->holdLeft);
+                        DWORD seen = now - (DWORD)(InvEaseInOut(p, CLOSE_X1, CLOSE_X2) * (float)CLOSE_MS);
+                        LONG  late = (LONG)(seen - start);
+                        if (late > -60 && late < 250) start = seen;
+                        LogF("close: slide started %ld ms after the usual time", late);
+                        StartModel(tb, tb->holdLeft, tb->lockFinal.left, &target, start,
                                    CLOSE_X1, CLOSE_X2, CLOSE_MS);
                         SyncModel(tb, m[i].left, now);
                         continue;
@@ -1740,6 +1759,7 @@ static BOOL TellHelper(void)
         PostMessageW(w, WM_APP + 2, (WPARAM)LookSet()->tintRgb, LookSet()->tint);
     }
     PostMessageW(w, WM_APP + 1, v, 0);
+    if (g_log) PostMessageW(w, WM_APP + 4, 1, 0);     /* helper writes iztap.log too */
     return TRUE;
 }
 
@@ -2202,6 +2222,30 @@ static void LogShellWindow(const char *what, HWND w)
     LogF("shell event %s: %s pid=%lu '%s'", what, exe8, (unsigned long)pid, title8);
 }
 
+/* Hidden by the desktop compositor (DWM "cloaked"). dwmapi is loaded on first use,
+   so the build needs no extra library. */
+static BOOL IsCoreWindow(HWND w)
+{
+    wchar_t cls[64];
+    return GetClassNameW(w, cls, 64) && !wcscmp(cls, L"Windows.UI.Core.CoreWindow");
+}
+
+static BOOL IsCloakedWindow(HWND w)
+{
+    typedef HRESULT (WINAPI *DwmGetAttr)(HWND, DWORD, PVOID, DWORD);
+    static DwmGetAttr get;
+    static BOOL tried;
+    DWORD cloaked = 0;
+    if (!tried) {
+        HMODULE m = LoadLibraryW(L"dwmapi.dll");
+        tried = TRUE;
+        if (m) get = (DwmGetAttr)(void *)GetProcAddress(m, "DwmGetWindowAttribute");
+    }
+    if (!get) return FALSE;
+    if (FAILED(get(w, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof cloaked))) return FALSE;
+    return cloaked != 0;
+}
+
 /* An app window opened: its taskbar icon is about to appear, the icon row only
    grows, so follow it live for a moment. */
 static void AppOpened(HWND w, const char *how)
@@ -2209,6 +2253,27 @@ static void AppOpened(HWND w, const char *how)
     DWORD now = NowMs();
     int k;
     if (w && w == g_lastOpened && now - g_lastOpenedAt < 400) return;   /* same window, twice */
+    /* A "created" report for a window that is already gone (closing Settings sends
+       one): nothing opened, and taking it would hide the close that follows. */
+    if (w && !IsWindow(w)) {
+        LogShellWindow("ignored (window already gone)", w);
+        return;
+    }
+    /* The inner window of a Store-style app (Settings, Windows Security...): its
+       frame window is the one with the taskbar button, and the inner one is also
+       "created" again while the app closes. */
+    if (w && IsCoreWindow(w)) {
+        LogShellWindow("ignored (inner app window)", w);
+        return;
+    }
+    /* Store-style apps (Windows Security, Settings...) live inside a frame window.
+       When the frame closes, the app's own hidden window is "created" again, which
+       isn't an app opening: it would cancel the close and the dock would only
+       shrink back a second later. */
+    if (w && now - g_lastCloseAt < 400 && (IsCloakedWindow(w) || !IsWindowVisible(w))) {
+        LogShellWindow("ignored (hidden, right after a close)", w);
+        return;
+    }
     g_lastOpened = w; g_lastOpenedAt = now;
     g_followUntil = now + FOLLOW_MS;
     for (k = 0; k < g_ntb; k++) {
@@ -2230,6 +2295,12 @@ static void AppClosed(HWND w, const char *how)
     static DWORD lastClose;
     DWORD now = NowMs();
     int k;
+    /* Store-style apps hide their own window inside the new frame as they open:
+       that isn't a close, and it would cut the opening stretch short. */
+    if (g_lastOpenedAt && now - g_lastOpenedAt < 400) {
+        LogShellWindow("ignored (right after an open)", w);
+        return;
+    }
     g_lastCloseAt = now;
     if (lastClose && now - lastClose < 1000) {
         /* another step of the same close: let the running follow-up carry on */
@@ -2266,6 +2337,34 @@ static BOOL HasTaskbarButton(HWND w)
     return TRUE;
 }
 
+/* Backup for an app that opens without any signal reaching us (the NVIDIA App runs
+   with administrator rights, and the taskbar's own signal can go quiet): a window
+   that comes to the front for the first time is an app that just opened. Asking for
+   the front window costs next to nothing and works for every app. */
+static void CheckNewForeground(void)
+{
+    static HWND last, seen[64];
+    static int  n, next;
+    HWND w = GetForegroundWindow();
+    DWORD now;
+    int i;
+
+    if (!w || w == last) return;
+    last = w;
+    if (!HasTaskbarButton(w) || IsCoreWindow(w)) return;
+    /* Forget windows that closed or went to the tray: they count as new next time. */
+    for (i = 0; i < n; i++)
+        if (seen[i] && seen[i] != w && !IsWindowVisible(seen[i])) seen[i] = NULL;
+    for (i = 0; i < n; i++) if (seen[i] == w) return;
+    seen[next] = w;
+    next = (next + 1) % 64;
+    if (n < 64) n++;
+
+    now = NowMs();
+    if (now - g_lastOpenedAt < 1500 || now - g_lastCloseAt < 600) return;   /* already handled */
+    AppOpened(w, "new in front");
+}
+
 /* The shell hook reports new windows, but not an app that was already running and
    just shows its window again (the NVIDIA App from its tray icon, Steam, Discord...).
    Window show/hide events catch those, so the dock stretches at once instead of on
@@ -2279,6 +2378,9 @@ static void CALLBACK WinShowHide(HWINEVENTHOOK hk, DWORD ev, HWND w, LONG obj, L
     int shown = ev == EVENT_OBJECT_SHOW || ev == EVENT_OBJECT_UNCLOAKED;
     if (obj != OBJID_WINDOW || child != CHILDID_SELF || !g_hMsg) return;
     if (!HasTaskbarButton(w)) return;
+    /* The inner window of Store-style apps and of Start/Search: never a taskbar
+       button of its own (the app's frame window is the one that counts). */
+    if (IsCoreWindow(w)) return;
     /* Chromium-based apps (the NVIDIA App...) appear by being "uncloaked" by the
        desktop compositor rather than shown. */
     PostMessageW(g_hMsg, shown ? WM_APP_WINSHOWN : WM_APP_WINHIDDEN, ev, (LPARAM)w);
@@ -2374,7 +2476,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_TIMER:
         if (wp == TIMER_TICK) {
-            if (!g_paused) TickAll(FALSE);
+            if (!g_paused) { CheckNewForeground(); TickAll(FALSE); }
         } else if (wp == TIMER_LAYOUT) {
             if (!g_paused) RefreshLayout(FALSE);
             if (g_baseOn) SetClearBase(TRUE);     /* Explorer can reset it: keep it on */
